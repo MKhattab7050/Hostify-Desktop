@@ -55,11 +55,22 @@ fn err(code: &'static str, message: &str) -> RuntimeError {
 }
 /// A conservative, language-independent estimate: one token per Unicode scalar plus output budget.
 pub fn check_input(content: &str, settings: &AiSettings) -> Result<(), RuntimeError> {
+    check_input_reserved(content, settings, 0)
+}
+pub fn check_input_reserved(
+    content: &str,
+    settings: &AiSettings,
+    reserved: usize,
+) -> Result<(), RuntimeError> {
     let chars = content.chars().count();
     if chars > settings.max_input_chars as usize {
         return Err(err("input_too_large", "Input exceeds the character limit"));
     }
-    if chars.saturating_add(settings.max_output_tokens as usize) > settings.num_ctx as usize {
+    if chars
+        .saturating_add(reserved)
+        .saturating_add(settings.max_output_tokens as usize)
+        > settings.num_ctx as usize
+    {
         return Err(err(
             "context_overflow",
             "Estimated input and output exceed context",
@@ -72,6 +83,7 @@ fn build_context(
     message_id: &str,
     content: &str,
     settings: &AiSettings,
+    reserved: usize,
 ) -> Vec<Value> {
     let mut history: Vec<_> = messages
         .iter()
@@ -84,8 +96,10 @@ fn build_context(
     {
         history.pop();
     }
-    let mut budget =
-        (settings.num_ctx - settings.max_output_tokens) as usize - content.chars().count();
+    let mut budget = (settings.num_ctx as usize)
+        .saturating_sub(settings.max_output_tokens as usize)
+        .saturating_sub(content.chars().count())
+        .saturating_sub(reserved);
     let mut selected = Vec::new();
     for message in history.into_iter().rev() {
         let cost = message.content.chars().count();
@@ -98,6 +112,35 @@ fn build_context(
     selected.reverse();
     selected.push(json!({"role":"user", "content":content}));
     selected
+}
+/// Keep the newest messages within the character budget, always retaining the last.
+pub fn trim_messages(messages: &[Value], budget_chars: usize) -> Vec<Value> {
+    let mut start = messages.len().saturating_sub(1);
+    let mut total = messages
+        .iter()
+        .map(|m| {
+            m.get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .count()
+        })
+        .sum::<usize>();
+    for (i, message) in messages.iter().enumerate().take(start) {
+        if total <= budget_chars {
+            start = i;
+            break;
+        }
+        total = total.saturating_sub(
+            message
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .count(),
+        );
+    }
+    messages[start..].to_vec()
 }
 /// Streams safe deltas and saves each received chunk, retaining partial output on interruption.
 #[allow(
@@ -119,7 +162,43 @@ pub async fn chat<R: RuntimeAdapter>(
     cancel: &CancellationToken,
     callback: &mut (dyn FnMut(&str) + Send),
 ) -> Result<(), RuntimeError> {
-    check_input(content, settings)?;
+    chat_with_assistant(
+        runtime,
+        scheduler,
+        db,
+        settings,
+        user_id,
+        conversation_id,
+        message_id,
+        model,
+        content,
+        cancel,
+        callback,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments, clippy::unnecessary_mut_passed, clippy::needless_borrow, clippy::explicit_auto_deref)]
+pub async fn chat_with_assistant<R: RuntimeAdapter>(
+    runtime: &R,
+    scheduler: &Scheduler,
+    db: &mut AiDatabase,
+    settings: &AiSettings,
+    user_id: &str,
+    conversation_id: &str,
+    message_id: &str,
+    model: &str,
+    content: &str,
+    cancel: &CancellationToken,
+    callback: &mut (dyn FnMut(&str) + Send),
+    config: Option<&crate::assistant::AssistantConfig>,
+) -> Result<Option<crate::assistant::ChatResult>, RuntimeError> {
+    let effective = config.map(|c| c.effective_settings(settings));
+    let request_settings = effective.as_ref().unwrap_or(settings);
+    let reserved = config.map_or(0, |c| c.prompt_chars());
+    check_input_reserved(content, request_settings, reserved)?;
     let conversation = db
         .get_conversation(user_id, conversation_id)
         .map_err(|e| RuntimeError {
@@ -134,15 +213,34 @@ pub async fn chat<R: RuntimeAdapter>(
     {
         return Err(err("not_found", "Streaming message not found"));
     }
-    let selected = build_context(&conversation.messages, message_id, content, settings);
+    let selected = build_context(
+        &conversation.messages,
+        message_id,
+        content,
+        request_settings,
+        reserved,
+    );
+    let selected = if let Some(c) = config {
+        crate::assistant::assemble_prompt(c, &selected)
+    } else {
+        selected
+    };
     let _permit = scheduler.acquire(cancel).await?;
     let mut text = String::new();
+    let mut marker_stream = config.map(|_| crate::assistant::MarkerStream::new());
     let mut usage: Option<Value> = None;
     let mut persistence_error = None;
     let mut on_chunk = |v: Value| {
         if let Some(delta) = v.pointer("/message/content").and_then(Value::as_str) {
-            text.push_str(delta);
-            callback(delta);
+            if let Some(stream) = marker_stream.as_mut() {
+                if let Some(safe) = stream.push(delta) {
+                    callback(&safe);
+                }
+                text = stream.visible().to_owned();
+            } else {
+                text.push_str(delta);
+                callback(delta);
+            }
             if let Err(e) = (&mut *db).update_message(user_id, message_id, &text, "streaming", None)
             {
                 persistence_error = Some(e.to_string());
@@ -161,7 +259,12 @@ pub async fn chat<R: RuntimeAdapter>(
             usage = Some(Value::Object(map));
         }
     };
-    let request = json!({"model":model,"messages":selected,"options":{"num_ctx":settings.num_ctx,"num_predict":settings.max_output_tokens},"keep_alive":settings.keep_alive});
+    let options = if let Some(c) = config {
+        json!({"num_ctx":request_settings.num_ctx,"num_predict":request_settings.max_output_tokens,"temperature":c.params.temperature,"top_p":c.params.top_p})
+    } else {
+        json!({"num_ctx":settings.num_ctx,"num_predict":settings.max_output_tokens})
+    };
+    let request = json!({"model":model,"messages":selected,"options":options,"keep_alive":settings.keep_alive});
     let result = tokio::time::timeout(
         Duration::from_secs(u64::from(settings.request_timeout_sec)),
         runtime.chat(request, cancel, &mut on_chunk),
@@ -182,17 +285,194 @@ pub async fn chat<R: RuntimeAdapter>(
         Err(e) if e.code == "cancelled" => "stopped",
         Err(_) => "failed",
     };
+    let parsed = if result.is_ok() {
+        config.zip(marker_stream.as_mut()).map(|(c, stream)| {
+            let (delta, visible, parsed) = stream.finish(c);
+            if let Some(delta) = delta {
+                callback(&delta);
+            }
+            text = visible;
+            parsed
+        })
+    } else {
+        None
+    };
     db.update_message(user_id, message_id, &text, status, usage.as_ref())
         .map_err(|e| RuntimeError {
             code: "internal",
             message: e.to_string(),
         })?;
 
-    result
+    result.map(|_| parsed)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    type TestFuture<'a, T> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, RuntimeError>> + Send + 'a>>;
+    struct RuntimeTestDouble {
+        request: Mutex<Option<Value>>,
+        stop: bool,
+    }
+    impl RuntimeAdapter for RuntimeTestDouble {
+        fn version(&self) -> TestFuture<'_, Value> {
+            Box::pin(async { unreachable!() })
+        }
+        fn tags(&self) -> TestFuture<'_, Value> {
+            Box::pin(async { unreachable!() })
+        }
+        fn ps(&self) -> TestFuture<'_, Value> {
+            Box::pin(async { unreachable!() })
+        }
+        fn show<'a>(&'a self, _: &'a str) -> TestFuture<'a, Value> {
+            Box::pin(async { unreachable!() })
+        }
+        fn delete<'a>(&'a self, _: &'a str) -> TestFuture<'a, Value> {
+            Box::pin(async { unreachable!() })
+        }
+        fn keep_alive<'a>(&'a self, _: &'a str, _: Value) -> TestFuture<'a, Value> {
+            Box::pin(async { unreachable!() })
+        }
+        fn pull<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a CancellationToken,
+            _: &'a mut (dyn FnMut(Value) + Send),
+        ) -> TestFuture<'a, ()> {
+            Box::pin(async { unreachable!() })
+        }
+        fn chat<'a>(
+            &'a self,
+            request: Value,
+            _: &'a CancellationToken,
+            callback: &'a mut (dyn FnMut(Value) + Send),
+        ) -> TestFuture<'a, ()> {
+            Box::pin(async move {
+                *self.request.lock().unwrap() = Some(request);
+                callback(json!({"message":{"content":"hello\n[[HAND"}}));
+                if self.stop {
+                    Err(err("cancelled", "Cancelled"))
+                } else {
+                    callback(json!({"message":{"content":"OFF: refund]]\nok"}}));
+                    Ok(())
+                }
+            })
+        }
+    }
+    #[tokio::test]
+    async fn assistant_stream_stop_and_effective_options() {
+        for stop in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = AiDatabase::open(dir.path()).unwrap();
+            db.create_conversation("owner", "c", "title", None).unwrap();
+            db.append_message("owner", "c", "m", "assistant", "", "streaming")
+                .unwrap();
+            let settings = AiSettings {
+                num_ctx: 2000,
+                max_output_tokens: 300,
+                ..Default::default()
+            };
+            let mut config = crate::assistant::AssistantConfig::template(None, &settings).unwrap();
+            config.params.num_ctx = 1200;
+            config.params.max_output_tokens = 200;
+            let runtime = RuntimeTestDouble {
+                request: Mutex::new(None),
+                stop,
+            };
+            let request_settings = if stop {
+                AiSettings {
+                    num_ctx: 1000,
+                    max_output_tokens: 100,
+                    ..settings.clone()
+                }
+            } else {
+                settings.clone()
+            };
+            let overflow = chat_with_assistant(
+                &runtime,
+                &Scheduler::new(1, 1),
+                &mut db,
+                &settings,
+                "owner",
+                "c",
+                "m",
+                "model",
+                &"x".repeat(1200),
+                &CancellationToken::new(),
+                &mut |_| {},
+                Some(&config),
+            )
+            .await;
+            assert_eq!(overflow.unwrap_err().code, "context_overflow");
+            assert!(runtime.request.lock().unwrap().is_none());
+            let mut emitted = String::new();
+            let result = chat_with_assistant(
+                &runtime,
+                &Scheduler::new(1, 1),
+                &mut db,
+                &request_settings,
+                "owner",
+                "c",
+                "m",
+                "model",
+                "hi",
+                &CancellationToken::new(),
+                &mut |s| emitted.push_str(s),
+                Some(&config),
+            )
+            .await;
+            let message = db
+                .get_conversation("owner", "c")
+                .unwrap()
+                .unwrap()
+                .messages
+                .remove(0);
+            assert_eq!(message.content, if stop { "hello\n" } else { "hello\nok" });
+            assert_eq!(message.content, emitted);
+            assert_eq!(message.status, if stop { "stopped" } else { "complete" });
+            assert_eq!(result.is_err(), stop);
+            let request = runtime.request.lock().unwrap();
+            assert_eq!(
+                request.as_ref().unwrap()["options"]["num_ctx"],
+                if stop { 1000 } else { 1200 }
+            );
+            assert_eq!(
+                request.as_ref().unwrap()["options"]["num_predict"],
+                if stop { 100 } else { 200 }
+            );
+            let lowered = AiSettings {
+                num_ctx: 1000,
+                max_output_tokens: 100,
+                ..settings.clone()
+            };
+            let effective = config.effective_settings(&lowered);
+            assert_eq!(
+                (effective.num_ctx, effective.max_output_tokens),
+                (1000, 100)
+            );
+            assert_eq!(
+                check_input_reserved(
+                    &"x".repeat(1200),
+                    &config.effective_settings(&settings),
+                    config.prompt_chars()
+                )
+                .unwrap_err()
+                .code,
+                "context_overflow"
+            );
+        }
+    }
+    #[test]
+    fn trim_keeps_newest_and_always_last() {
+        let messages = vec![
+            json!({"content":"old"}),
+            json!({"content":"middle"}),
+            json!({"content":"new"}),
+        ];
+        assert_eq!(trim_messages(&messages, 9), messages[1..]);
+        assert_eq!(trim_messages(&messages, 0), messages[2..]);
+        assert!(trim_messages(&[], 0).is_empty());
+    }
     #[tokio::test]
     async fn queue_saturation_and_cancellation() {
         let s = Scheduler::new(1, 0);
@@ -222,7 +502,7 @@ mod tests {
             max_output_tokens: 3,
             ..Default::default()
         };
-        let context = build_context(&messages, "4", "new", &settings);
+        let context = build_context(&messages, "4", "new", &settings, 0);
         assert_eq!(
             context,
             vec![

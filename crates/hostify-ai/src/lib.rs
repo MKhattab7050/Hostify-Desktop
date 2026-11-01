@@ -1,4 +1,4 @@
-﻿//! Isolated storage foundations for Hostify AI. No hosting or Tauri dependency.
+//! Isolated storage foundations for Hostify AI. No hosting or Tauri dependency.
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, path::Path};
@@ -105,8 +105,19 @@ impl AiDatabase {
                 CREATE INDEX messages_user_conversation ON messages(user_id, conversation_id);
                 CREATE TABLE operations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
                 PRAGMA user_version = 1;")?;
-        } else if version != 1 {
+        } else if version > 3 {
             return Err(rusqlite::Error::InvalidQuery.into());
+        }
+        if version < 2 {
+            tx.execute_batch("CREATE TABLE assistants (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, template TEXT, draft_json TEXT NOT NULL, draft_updated_at TEXT NOT NULL, published_version INTEGER, UNIQUE(id,user_id));
+                CREATE INDEX assistants_user ON assistants(user_id);
+                CREATE TABLE assistant_versions (assistant_id TEXT NOT NULL, version INTEGER NOT NULL, config_json TEXT NOT NULL, created_at TEXT NOT NULL, note TEXT, PRIMARY KEY(assistant_id,version), FOREIGN KEY(assistant_id) REFERENCES assistants(id) ON DELETE CASCADE);
+                CREATE TABLE eval_cases (id TEXT PRIMARY KEY, assistant_id TEXT NOT NULL, user_id TEXT NOT NULL, input TEXT NOT NULL, expect_json TEXT NOT NULL, FOREIGN KEY(assistant_id,user_id) REFERENCES assistants(id,user_id) ON DELETE CASCADE);
+                CREATE INDEX eval_cases_user ON eval_cases(user_id,assistant_id);
+                PRAGMA user_version = 2;")?;
+        }
+        if version < 3 {
+            tx.execute_batch("ALTER TABLE conversations ADD COLUMN assistant_id TEXT; ALTER TABLE conversations ADD COLUMN assistant_version INTEGER; PRAGMA user_version = 3;")?;
         }
         tx.execute(
             "UPDATE messages SET status='interrupted' WHERE status='streaming'",
@@ -161,7 +172,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = AiDatabase::open(dir.path()).unwrap();
         db.0.execute(
-            "INSERT INTO conversations VALUES ('c','owner','title',NULL,'now')",
+            "INSERT INTO conversations (id,user_id,title,model,updated_at) VALUES ('c','owner','title',NULL,'now')",
             [],
         )
         .unwrap();
@@ -179,7 +190,7 @@ mod tests {
         {
             let db = AiDatabase::open(dir.path()).unwrap();
             db.0.execute(
-                "INSERT INTO conversations VALUES ('c','owner','title',NULL,'now')",
+                "INSERT INTO conversations (id,user_id,title,model,updated_at) VALUES ('c','owner','title',NULL,'now')",
                 [],
             )
             .unwrap();
@@ -210,4 +221,6 @@ pub mod runtime;
 pub mod scheduler;
 
 pub mod assistant;
+
+mod assistant_repository;
 

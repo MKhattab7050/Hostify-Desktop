@@ -32,7 +32,7 @@ The intended operation transitions are `queued -> running -> done|failed|cancell
 
 ## Feature and verification matrix
 
-Status columns mean independently demonstrated, not merely designed. Test-double verification refers to the local fake Ollama server; its coverage is partial. Real-model verification is blocked by the absence of Ollama and models; installing or downloading them is not authorized.
+Status columns mean independently demonstrated, not merely designed. Test-double verification refers to the local fake Ollama server; its coverage is partial. Real-model verification has not been done because Ollama and a model are not installed on this PC.
 
 | Feature group | Milestone | Implemented | Verified (automated, test double) | Verified (real model) | Externally blocked |
 |---|---:|---|---|---|---|
@@ -44,7 +44,7 @@ Status columns mean independently demonstrated, not merely designed. Test-double
 | Chat and conversation storage | 1 | Partial repository and streaming service | Partial: isolation, recovery, reasoning filter, stop and timeout | No | Real runtime unavailable |
 | Scheduler, cancellation and limits | 1 | Partial | Queue saturation, input limits, chat stop and timeout | No | Real runtime unavailable |
 | Settings, privacy and operational logs | 1 | Settings and partial redaction | Unit tests | N/A | No |
-| Assistants and instructions | 2 | Partial: standalone config, prompt and marker helpers; no storage or IPC | Unit tests for helpers only | No | Real runtime unavailable |
+| Assistants and instructions | 2 | Engine: storage, immutable versions, assistant chat, test and evaluation runs. Desktop UI connected, not yet driven end to end | Engine through dispatch: streaming, markers, versions, stop, limits, evaluation. Frontend against mock data only | No | Real runtime unavailable |
 | Knowledge and retrieval | 3 | No | No | No | Real runtime unavailable |
 | API gateway and keys | 4 | No | No | No | Real runtime unavailable |
 | Remote access, administration and hardening | 5-6 | No | No | No | Real runtime unavailable |

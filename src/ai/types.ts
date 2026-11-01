@@ -120,6 +120,7 @@ export interface ConversationSummary {
     title: string;
     model?: string;
     assistantId?: string;
+    assistantVersion?: number | null;
     updatedAt: string;
     messageCount: number;
 }
@@ -129,6 +130,7 @@ export interface Conversation {
     title: string;
     model?: string;
     assistantId?: string;
+    assistantVersion?: number | null;
     messages: Message[];
 }
 /** Progress and terminal state of a model operation. */
@@ -145,13 +147,25 @@ export interface AiOpEvent {
 /** Incremental assistant output and its terminal state. */
 export interface AiChatEvent {
     opId: string;
-    conversationId: string;
-    messageId: string;
+    conversationId: string | null;
+    messageId: string | null;
     delta?: string;
     done?: boolean;
     status?: Message['status'];
     error?: AiError;
     usage?: AiUsage;
+    result?: AssistantResult;
+}
+export interface AiEvalEvent {
+    opId: string;
+    caseId?: string;
+    index?: number;
+    total?: number;
+    result?: EvalResult;
+    done?: boolean;
+    status?: 'complete' | 'stopped' | 'failed';
+    results?: EvalResult[];
+    error?: AiError;
 }
 // Short names retained for existing callers.
 export type Settings = AiSettings;

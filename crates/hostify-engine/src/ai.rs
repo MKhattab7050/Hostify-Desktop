@@ -36,6 +36,97 @@ fn optional<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>> {
     }
 }
 
+fn model_names_match(left: &str, right: &str) -> bool {
+    fn normalized(name: &str) -> (&str, &str) {
+        match name.rsplit_once(':') {
+            Some((base, tag)) if !tag.contains('/') => (base, tag),
+            _ => (name, "latest"),
+        }
+    }
+    normalized(left) == normalized(right)
+}
+
+#[cfg(test)]
+mod model_name_tests {
+    use super::model_names_match;
+    #[test]
+    fn latest_tag_is_implicit() {
+        assert!(model_names_match("llama3", "llama3:latest"));
+        assert!(model_names_match("llama3:latest", "llama3"));
+        assert!(model_names_match("llama3:8b", "llama3:8b"));
+        assert!(!model_names_match("llama3:8b", "llama3"));
+        assert!(model_names_match(
+            "localhost:5000/llama3",
+            "localhost:5000/llama3:latest"
+        ));
+    }
+}
+
+async fn run_transient<F>(
+    settings: &AiSettings,
+    config: &hostify_ai::assistant::AssistantConfig,
+    messages: Vec<Value>,
+    scheduler: &Scheduler,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut emit: F,
+) -> std::result::Result<
+    (String, hostify_ai::assistant::ChatResult, Option<Value>),
+    hostify_ai::runtime::RuntimeError,
+>
+where
+    F: FnMut(&str) + Send,
+{
+    let effective = config.effective_settings(settings);
+    let adapter = OllamaAdapter::new(
+        &settings.base_url,
+        Duration::from_secs(u64::from(settings.request_timeout_sec)),
+    )
+    .map_err(|e| hostify_ai::runtime::RuntimeError {
+        code: "internal",
+        message: e.to_string(),
+    })?;
+    let request = json!({"model":config.model,"messages":hostify_ai::assistant::assemble_prompt(config, &messages),
+        "options":{"temperature":config.params.temperature,"top_p":config.params.top_p,
+        "num_predict":effective.max_output_tokens,"num_ctx":effective.num_ctx},"keep_alive":settings.keep_alive});
+    let _permit = scheduler.acquire(cancel).await?;
+    let mut stream = hostify_ai::assistant::MarkerStream::new();
+    let mut usage = None;
+    let mut callback = |chunk: Value| {
+        if let Some(delta) = chunk.pointer("/message/content").and_then(Value::as_str) {
+            if let Some(delta) = stream.push(delta) {
+                emit(&delta);
+            }
+        }
+        let prompt = chunk.get("prompt_eval_count").and_then(Value::as_u64);
+        let output = chunk.get("eval_count").and_then(Value::as_u64);
+        if prompt.is_some() || output.is_some() {
+            let mut counts = serde_json::Map::new();
+            if let Some(n) = prompt {
+                counts.insert("promptEvalCount".into(), json!(n));
+            }
+            if let Some(n) = output {
+                counts.insert("evalCount".into(), json!(n));
+            }
+            usage = Some(Value::Object(counts));
+        }
+    };
+    tokio::time::timeout(
+        Duration::from_secs(u64::from(settings.request_timeout_sec)),
+        adapter.chat(request, cancel, &mut callback),
+    )
+    .await
+    .map_err(|_| hostify_ai::runtime::RuntimeError {
+        code: "timeout",
+        message: "Request timed out".into(),
+    })??;
+    drop(callback);
+    let (delta, output, parsed) = stream.finish(config);
+    if let Some(delta) = delta {
+        emit(&delta);
+    }
+    Ok((output, parsed, usage))
+}
+
 pub struct AiService {
     root: PathBuf,
     db: tokio::sync::OnceCell<Arc<Mutex<AiDatabase>>>,
@@ -85,10 +176,57 @@ impl AiService {
     }
     async fn send_chat(&self, p: Value, settings: AiSettings) -> Result<Value> {
         let conversation_id = required(&p, "conversationId")?.to_owned();
-        let content = required(&p, "content")?.to_owned();
-        let model = optional(&p, "model")?
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
+        let regenerate = optional(&p, "regenerateMessageId")?.map(str::to_owned);
+        let requested_assistant = optional(&p, "assistantId")?.map(str::to_owned);
+        let lookup_id = conversation_id.clone();
+        let conversation = self
+            .work(move |db| {
+                let conversation = db
+                    .get_conversation("owner", &lookup_id)
+                    .map_err(db_error)?
+                    .ok_or_else(|| error("not_found", "Conversation not found"))?;
+                Ok(json!(conversation))
+            })
+            .await?;
+        let (content, existing_user_id) = if let Some(id) = regenerate.as_deref() {
+            let messages = conversation["messages"].as_array().expect("conversation messages");
+            let index = messages.iter().position(|m| m["id"] == id)
+                .ok_or_else(|| error("not_found", "Message not found"))?;
+            if index + 1 != messages.len() || messages[index]["role"] != "assistant" {
+                return Err(error("invalid_input", "Regenerate target must be the last assistant message"));
+            }
+            let user = index.checked_sub(1).and_then(|i| messages.get(i))
+                .filter(|m| m["role"] == "user")
+                .ok_or_else(|| error("invalid_input", "Assistant message must follow a user message"))?;
+            (user["content"].as_str().unwrap_or_default().to_owned(), Some(user["id"].as_str().unwrap_or_default().to_owned()))
+        } else {
+            (required(&p, "content")?.to_owned(), None)
+        };
+        let stored_assistant = conversation["assistantId"].as_str().map(str::to_owned);
+        let selected_id = requested_assistant.clone().or(stored_assistant);
+        let selected = if let Some(id) = selected_id.as_ref() {
+            match self.assistant_config(id.clone(), Value::Null).await {
+                Ok(config) => Some(config),
+                Err(e)
+                    if requested_assistant.is_none() && e.to_string().contains("\"not_found\"") =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let model = selected
+            .as_ref()
+            .map(|(_, c)| c.model.clone())
+            .or_else(|| {
+                optional(&p, "model")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| {
                 settings
                     .default_model
@@ -96,59 +234,60 @@ impl AiService {
                     .filter(|s| !s.trim().is_empty())
             })
             .ok_or_else(|| error("model_missing", "No model selected"))?;
-        let regenerate = optional(&p, "regenerateMessageId")?.map(str::to_owned);
-        hostify_ai::scheduler::check_input(&content, &settings)
+        if let Some((_, config)) = &selected {
+            if config.model.trim().is_empty() {
+                return Err(error("model_missing", "No model selected"));
+            }
+            hostify_ai::scheduler::check_input_reserved(
+                &content,
+                &config.effective_settings(&settings),
+                config.prompt_chars(),
+            )
             .map_err(|e| error(e.code, e.message))?;
+        } else {
+            hostify_ai::scheduler::check_input(&content, &settings)
+                .map_err(|e| error(e.code, e.message))?;
+        }
         let op_id = uuid::Uuid::new_v4().to_string();
-        let user_id = uuid::Uuid::new_v4().to_string();
+        let user_id = existing_user_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let assistant_id = uuid::Uuid::new_v4().to_string();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let scheduler;
-        {
-            let mut ops = self.operations.lock().map_err(|e| error("internal", e))?;
-            let mut current = self.scheduler.lock().map_err(|e| error("internal", e))?;
-            if ops.is_empty()
-                && current.as_ref().is_none_or(|(concurrent, queued, _)| {
-                    *concurrent != settings.max_concurrent || *queued != settings.queue_max
-                })
-            {
-                *current = Some((
-                    settings.max_concurrent,
-                    settings.queue_max,
-                    Arc::new(Scheduler::new(
-                        settings.max_concurrent as usize,
-                        settings.queue_max as usize,
-                    )),
-                ));
-            }
-            let (concurrent, queued, active_scheduler) = current.as_ref().unwrap();
-            if ops.len() >= (*concurrent + *queued) as usize {
-                return Err(error("queue_full", "Queue is full"));
-            }
-            scheduler = active_scheduler.clone();
-            ops.insert(op_id.clone(), cancel.clone());
-        }
+        let scheduler = self.admit(&settings, &op_id, &cancel)?;
         let cid = conversation_id.clone();
         let uid = user_id.clone();
         let aid = assistant_id.clone();
         let text = content.clone();
+        let selected_for_db = selected.clone();
+        let model_for_db = model.clone();
         let prepared = self
             .work(move |db| {
                 let conversation = db
                     .get_conversation("owner", &cid)
                     .map_err(db_error)?
                     .ok_or_else(|| error("not_found", "Conversation not found"))?;
-                if let Some(id) = regenerate {
-                    if !conversation
-                        .messages
-                        .iter()
-                        .any(|m| m.id == id && m.role == "assistant")
+                if let Some(id) = regenerate.as_deref() {
+                    let index = conversation.messages.iter().position(|m| m.id == id)
+                        .ok_or_else(|| error("not_found", "Message not found"))?;
+                    if index + 1 != conversation.messages.len()
+                        || conversation.messages[index].role != "assistant"
+                        || index == 0
+                        || conversation.messages[index - 1].role != "user"
+                        || conversation.messages[index - 1].id != uid
+                        || conversation.messages[index - 1].content != text
                     {
-                        return Err(error("not_found", "Message not found"));
+                        return Err(error("invalid_input", "Conversation changed before regeneration"));
                     }
                 }
-                db.append_message("owner", &cid, &uid, "user", &text, "complete")
-                    .map_err(db_error)?;
+                if let (Some(id), Some((version, _))) = (&selected_id, &selected_for_db) {
+                    db.set_conversation_assistant("owner", &cid, id, *version, &model_for_db)
+                        .map_err(db_error)?;
+                }
+                if let Some(id) = regenerate.as_deref() {
+                    db.delete_message("owner", &cid, id).map_err(db_error)?;
+                } else {
+                    db.append_message("owner", &cid, &uid, "user", &text, "complete")
+                        .map_err(db_error)?;
+                }
                 db.append_message("owner", &cid, &aid, "assistant", "", "streaming")
                     .map_err(db_error)?;
                 Ok(json!({}))
@@ -182,7 +321,7 @@ impl AiService {
                     last = std::time::Instant::now();
                 }
             };
-            let result = (|| -> std::result::Result<(), hostify_ai::runtime::RuntimeError> {
+            let result = (|| -> std::result::Result<Option<hostify_ai::assistant::ChatResult>, hostify_ai::runtime::RuntimeError> {
                 let mut db = AiDatabase::open_existing(&root).map_err(|e| {
                     hostify_ai::runtime::RuntimeError {
                         code: "internal",
@@ -197,7 +336,7 @@ impl AiService {
                     code: "internal",
                     message: e.to_string(),
                 })?;
-                handle.block_on(hostify_ai::scheduler::chat(
+                handle.block_on(hostify_ai::scheduler::chat_with_assistant(
                     &adapter,
                     &scheduler,
                     &mut db,
@@ -209,6 +348,7 @@ impl AiService {
                     &content,
                     &cancel,
                     &mut callback,
+                    selected.as_ref().map(|(_, c)| c),
                 ))
             })();
             drop(callback);
@@ -217,7 +357,7 @@ impl AiService {
                 emit_delta(&pending);
             }
             let status = match &result {
-                Ok(()) => "complete",
+                Ok(_) => "complete",
                 Err(e) if e.code == "cancelled" => "stopped",
                 Err(_) => "failed",
             };
@@ -242,6 +382,9 @@ impl AiService {
                 map.remove(&task_op);
             }
             let mut event = json!({"opId":task_op,"conversationId":task_cid,"messageId":task_aid,"done":true,"status":status});
+            if let Ok(Some(ref parsed)) = result {
+                event["result"] = json!(parsed);
+            }
             if let Err(e) = result {
                 if e.code != "cancelled" {
                     event["error"] = json!({"code":e.code,"message":e.message});
@@ -253,6 +396,249 @@ impl AiService {
             store.emit("ai_chat", event);
         });
         Ok(json!({"opId":op_id,"userMessageId":user_id,"assistantMessageId":assistant_id}))
+    }
+    async fn assistant_config(
+        &self,
+        id: String,
+        target: Value,
+    ) -> Result<(i64, hostify_ai::assistant::AssistantConfig)> {
+        let data = self
+            .work(move |db| {
+                let a = db
+                    .assistant("owner", &id)
+                    .map_err(db_error)?
+                    .ok_or_else(|| error("not_found", "Assistant not found"))?;
+                if target == "draft" {
+                    return Ok(json!({"version":0,"config":a["draft"]}));
+                }
+                let version = if target.is_null() {
+                    a["publishedVersion"]
+                        .as_i64()
+                        .ok_or_else(|| error("not_found", "Assistant has no published version"))?
+                } else {
+                    target
+                        .as_i64()
+                        .filter(|v| *v > 0)
+                        .ok_or_else(|| error("invalid_input", "Invalid target"))?
+                };
+                db.assistant_version("owner", &id, version)
+                    .map_err(db_error)?
+                    .ok_or_else(|| error("not_found", "Assistant version not found"))
+            })
+            .await?;
+        Ok((
+            data["version"].as_i64().unwrap(),
+            serde_json::from_value(data["config"].clone()).map_err(|e| error("internal", e))?,
+        ))
+    }
+    fn admit(
+        &self,
+        settings: &AiSettings,
+        op_id: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Arc<Scheduler>> {
+        let mut ops = self.operations.lock().map_err(|e| error("internal", e))?;
+        let mut current = self.scheduler.lock().map_err(|e| error("internal", e))?;
+        if ops.is_empty()
+            && current
+                .as_ref()
+                .is_none_or(|(c, q, _)| *c != settings.max_concurrent || *q != settings.queue_max)
+        {
+            *current = Some((
+                settings.max_concurrent,
+                settings.queue_max,
+                Arc::new(Scheduler::new(
+                    settings.max_concurrent as usize,
+                    settings.queue_max as usize,
+                )),
+            ));
+        }
+        let (concurrent, queued, scheduler) = current.as_ref().unwrap();
+        if ops.len() >= (*concurrent + *queued) as usize {
+            return Err(error("queue_full", "Queue is full"));
+        }
+        let scheduler = scheduler.clone();
+        ops.insert(op_id.to_owned(), cancel.clone());
+        Ok(scheduler)
+    }
+
+    async fn transient_config(
+        &self,
+        p: &Value,
+        id_key: &str,
+        settings: &AiSettings,
+    ) -> Result<(String, hostify_ai::assistant::AssistantConfig)> {
+        let id = required(p, id_key)?.to_owned();
+        let target = p
+            .get("target")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .ok_or_else(|| error("invalid_input", "target is required"))?;
+        let is_draft = target.as_str() == Some("draft");
+        let (_, config) = self.assistant_config(id.clone(), target).await?;
+        if config.model.trim().is_empty() {
+            return Err(error("model_missing", "No model selected"));
+        }
+        if is_draft {
+            config
+                .validate(settings)
+                .map_err(|e| error("invalid_input", e))?;
+        }
+        Ok((id, config))
+    }
+
+    async fn assistant_test(&self, p: Value, settings: AiSettings) -> Result<Value> {
+        let (_, config) = self.transient_config(&p, "id", &settings).await?;
+        let messages = p["messages"]
+            .as_array()
+            .filter(|messages| !messages.is_empty())
+            .ok_or_else(|| error("invalid_input", "messages is required"))?;
+        if messages.iter().any(|m| {
+            !matches!(m["role"].as_str(), Some("user" | "assistant"))
+                || m["content"].as_str().is_none()
+        }) || messages.last().unwrap()["role"] != "user"
+        {
+            return Err(error("invalid_input", "Invalid messages"));
+        }
+        let effective = config.effective_settings(&settings);
+        hostify_ai::scheduler::check_input_reserved(
+            messages.last().unwrap()["content"].as_str().unwrap(),
+            &effective,
+            config.prompt_chars(),
+        )
+        .map_err(|e| error(e.code, e.message))?;
+        let budget = (effective.num_ctx as usize)
+            .saturating_sub(effective.max_output_tokens as usize)
+            .saturating_sub(config.prompt_chars());
+        let messages = hostify_ai::scheduler::trim_messages(messages, budget);
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let scheduler = self.admit(&settings, &op_id, &cancel)?;
+        let task_id = op_id.clone();
+        let store = self.store.clone();
+        let ops = self.operations.clone();
+        tokio::spawn(async move {
+            let result = run_transient(&settings, &config, messages, &scheduler, &cancel, |delta| {
+                store.emit("ai_chat", json!({"opId":task_id,"conversationId":null,"messageId":null,"delta":delta}));
+            }).await;
+            let mut event =
+                json!({"opId":task_id,"conversationId":null,"messageId":null,"done":true});
+            match result {
+                Ok((_, parsed, usage)) => {
+                    event["status"] = json!("complete");
+                    event["result"] = json!(parsed);
+                    if let Some(usage) = usage {
+                        event["usage"] = usage;
+                    }
+                }
+                Err(e) => {
+                    event["status"] = json!(if e.code == "cancelled" {
+                        "stopped"
+                    } else {
+                        "failed"
+                    });
+                    if e.code != "cancelled" {
+                        event["error"] = json!({"code":e.code,"message":e.message});
+                    }
+                }
+            }
+            if let Ok(mut map) = ops.lock() {
+                map.remove(&task_id);
+            }
+            store.emit("ai_chat", event);
+        });
+        Ok(json!({"opId":op_id}))
+    }
+
+    async fn eval_run(&self, p: Value, settings: AiSettings) -> Result<Value> {
+        let (id, config) = self.transient_config(&p, "assistantId", &settings).await?;
+        let cases = self
+            .work(move |db| {
+                Ok(json!(
+                    db.eval_cases("owner", &id)
+                        .map_err(db_error)?
+                        .ok_or_else(|| error("not_found", "Assistant not found"))?
+                ))
+            })
+            .await?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let scheduler = self.admit(&settings, &op_id, &cancel)?;
+        let task_id = op_id.clone();
+        let store = self.store.clone();
+        let ops = self.operations.clone();
+        tokio::spawn(async move {
+            let mut results = Vec::new();
+            let mut failure = None;
+            let total = cases.len();
+            for (index, case) in cases.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    failure = Some(hostify_ai::runtime::RuntimeError {
+                        code: "cancelled",
+                        message: "Cancelled".into(),
+                    });
+                    break;
+                }
+                let input = case["input"].as_str().unwrap_or("");
+                let effective = config.effective_settings(&settings);
+                let result = if let Err(e) = hostify_ai::scheduler::check_input_reserved(
+                    input,
+                    &effective,
+                    config.prompt_chars(),
+                ) {
+                    json!({"caseId":case["id"],"passed":false,"checks":[{"name":"input","passed":false,"detail":e.message}],"output":""})
+                } else {
+                    let history = vec![json!({"role":"user","content":input})];
+                    match run_transient(&settings, &config, history, &scheduler, &cancel, |_| {})
+                        .await
+                    {
+                        Ok((output, parsed, _)) => {
+                            let expect = &case["expect"];
+                            let expected = expect["kind"].as_str().unwrap_or("");
+                            let mut checks = vec![
+                                json!({"name":"kind","passed":parsed.kind == expected,"detail":format!("Expected {}, got {}", expected, parsed.kind)}),
+                            ];
+                            for (key, include) in [("mustInclude", true), ("mustNotInclude", false)]
+                            {
+                                if let Some(items) = expect[key].as_array() {
+                                    for item in items {
+                                        let needle = item.as_str().unwrap_or("");
+                                        checks.push(json!({"name":key,"passed":output.contains(needle) == include,"detail":needle}));
+                                    }
+                                }
+                            }
+                            json!({"caseId":case["id"],"passed":checks.iter().all(|c| c["passed"] == true),"checks":checks,"output":output})
+                        }
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                };
+                store.emit("ai_eval", json!({"opId":task_id,"caseId":case["id"],"index":index,"total":total,"result":result}));
+                results.push(result);
+            }
+            let mut event =
+                json!({"opId":task_id,"done":true,"status":"complete","results":results});
+            if let Some(e) = failure {
+                event["status"] = json!(if e.code == "cancelled" {
+                    "stopped"
+                } else {
+                    "failed"
+                });
+                if e.code != "cancelled" {
+                    event["error"] = json!({"code":e.code,"message":e.message});
+                }
+            }
+            if let Ok(mut map) = ops.lock() {
+                map.remove(&task_id);
+            }
+            store.emit("ai_eval", event);
+        });
+        Ok(json!({"opId":op_id}))
     }
     async fn benchmark(&self, p: Value, settings: AiSettings) -> Result<Value> {
         let model = required(&p, "model")?.to_owned();
@@ -394,6 +780,19 @@ impl AiService {
     }
     pub async fn dispatch(&self, method: &str, p: Value) -> Result<Value> {
         const METHODS: &[&str] = &[
+            "ai_assistants",
+            "ai_assistant",
+            "ai_assistant_create",
+            "ai_assistant_update_draft",
+            "ai_assistant_publish",
+            "ai_assistant_version",
+            "ai_assistant_restore",
+            "ai_assistant_delete",
+            "ai_eval_cases",
+            "ai_eval_case_upsert",
+            "ai_eval_case_delete",
+            "ai_assistant_test",
+            "ai_eval_run",
             "ai_benchmark",
             "ai_model_pull",
             "ai_op_cancel",
@@ -439,7 +838,66 @@ impl AiService {
         if !settings.enabled && method != "ai_status" {
             return Err(error("disabled", "AI is disabled"));
         }
+        if method == "ai_assistant_publish" {
+            let user = "owner";
+            let id = required(&p, "id")?.to_owned();
+            let assistant = self
+                .work(move |db| {
+                    Ok(db
+                        .assistant(user, &id)
+                        .map_err(db_error)?
+                        .ok_or_else(|| error("not_found", "Assistant not found"))?)
+                })
+                .await?;
+            let model = assistant["draft"]["model"]
+                .as_str()
+                .filter(|m| !m.trim().is_empty())
+                .ok_or_else(|| error("model_missing", "No model selected"))?;
+            let adapter = OllamaAdapter::new(
+                &settings.base_url,
+                Duration::from_secs(u64::from(settings.request_timeout_sec)),
+            )
+            .map_err(db_error)?;
+            let tags = adapter.tags().await.map_err(|e| error(e.code, e.message))?;
+            if !tags["models"].as_array().is_some_and(|models| {
+                models.iter().any(|m| {
+                    m["name"]
+                        .as_str()
+                        .is_some_and(|name| model_names_match(name, model))
+                })
+            }) {
+                return Err(error("model_missing", "Model is not installed"));
+            }
+            // Reject a concurrent draft edit rather than publish an unchecked model.
+            let expected = assistant["draft"].clone();
+            let user = "owner";
+            let id = required(&p, "id")?.to_owned();
+            let note = optional(&p, "note")?.map(str::to_owned);
+            return self
+                .work(move |db| {
+                    let current = db
+                        .assistant(user, &id)
+                        .map_err(db_error)?
+                        .ok_or_else(|| error("not_found", "Assistant not found"))?;
+                    if current["draft"] != expected {
+                        return Err(error(
+                            "invalid_input",
+                            "Draft changed while checking the model",
+                        ));
+                    }
+                    db.publish_assistant(user, &id, note.as_deref(), &expected)
+                        .map_err(db_error)?
+                        .ok_or_else(|| error("not_found", "Assistant not found"))?;
+                    Ok(db
+                        .assistant(user, &id)
+                        .map_err(db_error)?
+                        .ok_or_else(|| error("not_found", "Assistant not found"))?)
+                })
+                .await;
+        }
         match method {
+            "ai_assistant_test" => self.assistant_test(p, settings).await,
+            "ai_eval_run" => self.eval_run(p, settings).await,
             "ai_benchmark" => self.benchmark(p, settings).await,
             "ai_model_pull" => self.pull_model(p, settings).await,
             "ai_op_cancel" => {
@@ -449,7 +907,13 @@ impl AiService {
                     token.cancel();
                     true
                 });
-                Ok(json!({"cancelled":cancelled}))
+                drop(pulls);
+                let operations = self.operations.lock().map_err(|e| error("internal", e))?;
+                let cancelled_op = operations.get(id).is_some_and(|token| {
+                    token.cancel();
+                    true
+                });
+                Ok(json!({"cancelled":cancelled || cancelled_op}))
             }
             "ai_chat_stop" => {
                 let id = required(&p, "opId")?;
@@ -459,6 +923,165 @@ impl AiService {
                     true
                 });
                 Ok(json!({"stopped": stopped}))
+            }
+            "ai_assistants"
+            | "ai_assistant"
+            | "ai_assistant_create"
+            | "ai_assistant_update_draft"
+            | "ai_assistant_version"
+            | "ai_assistant_restore"
+            | "ai_assistant_delete"
+            | "ai_eval_cases"
+            | "ai_eval_case_upsert"
+            | "ai_eval_case_delete" => {
+                let method = method.to_owned();
+                self.work(move |db| {
+                    let user = "owner";
+                    let missing = || error("not_found", "Assistant or item not found");
+                    let version = || {
+                        p.get("version")
+                            .and_then(Value::as_i64)
+                            .filter(|v| *v > 0)
+                            .ok_or_else(|| error("invalid_input", "version is required"))
+                    };
+                    match method.as_str() {
+                        "ai_assistants" => Ok(json!(db.assistants(user).map_err(db_error)?)),
+                        "ai_assistant" => Ok(db
+                            .assistant(user, required(&p, "id")?)
+                            .map_err(db_error)?
+                            .ok_or_else(missing)?),
+                        "ai_assistant_create" => {
+                            let id = uuid::Uuid::new_v4().to_string();
+                            let template = optional(&p, "template")?;
+                            let draft = hostify_ai::assistant::AssistantConfig::template(
+                                template, &settings,
+                            )
+                            .map_err(db_error)?;
+                            db.create_assistant(
+                                user,
+                                &id,
+                                required(&p, "name")?,
+                                optional(&p, "description")?.unwrap_or(""),
+                                template,
+                                &draft,
+                            )
+                            .map_err(db_error)?;
+                            Ok(db
+                                .assistant(user, &id)
+                                .map_err(db_error)?
+                                .ok_or_else(missing)?)
+                        }
+                        "ai_assistant_update_draft" => {
+                            let draft = serde_json::from_value(
+                                p.get("draft").cloned().unwrap_or(Value::Null),
+                            )
+                            .map_err(|e| error("invalid_input", e))?;
+                            let id = required(&p, "id")?;
+                            if !db
+                                .update_assistant_draft(
+                                    user,
+                                    id,
+                                    &draft,
+                                    optional(&p, "name")?,
+                                    optional(&p, "description")?,
+                                )
+                                .map_err(db_error)?
+                            {
+                                return Err(missing());
+                            }
+                            Ok(db
+                                .assistant(user, id)
+                                .map_err(db_error)?
+                                .ok_or_else(missing)?)
+                        }
+                        "ai_assistant_version" => Ok(db
+                            .assistant_version(user, required(&p, "id")?, version()?)
+                            .map_err(db_error)?
+                            .ok_or_else(missing)?),
+                        "ai_assistant_restore" => {
+                            let id = required(&p, "id")?;
+                            if !db
+                                .restore_assistant(user, id, version()?)
+                                .map_err(db_error)?
+                            {
+                                return Err(missing());
+                            }
+                            Ok(db
+                                .assistant(user, id)
+                                .map_err(db_error)?
+                                .ok_or_else(missing)?)
+                        }
+                        "ai_assistant_delete" => {
+                            match db
+                                .delete_assistant(
+                                    user,
+                                    required(&p, "id")?,
+                                    required(&p, "confirmName")?,
+                                )
+                                .map_err(db_error)?
+                            {
+                                None => Err(missing()),
+                                Some(false) => Err(error(
+                                    "invalid_input",
+                                    "Confirmation must match the assistant name",
+                                )),
+                                Some(true) => Ok(json!({"ok":true})),
+                            }
+                        }
+                        "ai_eval_cases" => Ok(json!(
+                            db.eval_cases(user, required(&p, "assistantId")?)
+                                .map_err(db_error)?
+                                .ok_or_else(missing)?
+                        )),
+                        "ai_eval_case_upsert" => {
+                            let assistant = required(&p, "assistantId")?;
+                            let case = p
+                                .get("case")
+                                .filter(|v| v.is_object())
+                                .ok_or_else(|| error("invalid_input", "case is required"))?;
+                            let id = optional(case, "id")?
+                                .filter(|id| !id.trim().is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                            let input = required(case, "input")?;
+                            let expect = case
+                                .get("expect")
+                                .filter(|v| v.is_object())
+                                .ok_or_else(|| error("invalid_input", "expect is required"))?;
+                            if !matches!(
+                                expect.get("kind").and_then(Value::as_str),
+                                Some("answer" | "fallback" | "handoff")
+                            ) || ["mustInclude", "mustNotInclude"].iter().any(|k| {
+                                expect.get(*k).is_some_and(|v| {
+                                    !v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+                                })
+                            }) {
+                                return Err(error("invalid_input", "Invalid expectation"));
+                            }
+                            if !db
+                                .upsert_eval_case(user, assistant, &id, input, expect)
+                                .map_err(db_error)?
+                            {
+                                return Err(missing());
+                            }
+                            Ok(json!({"id":id,"input":input,"expect":expect}))
+                        }
+                        _ => {
+                            if !db
+                                .delete_eval_case(
+                                    user,
+                                    required(&p, "assistantId")?,
+                                    required(&p, "id")?,
+                                )
+                                .map_err(db_error)?
+                            {
+                                return Err(missing());
+                            }
+                            Ok(json!({"ok":true}))
+                        }
+                    }
+                })
+                .await
             }
             "ai_chat_send" => self.send_chat(p, settings).await,
             "ai_model_delete" | "ai_model_load" | "ai_model_unload" => {

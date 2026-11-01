@@ -15,6 +15,24 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+/// Engine events the shell passes on to the UI. An event missing here never
+/// reaches the frontend, even though engine-level tests still see it.
+fn is_forwarded_event(event: &str) -> bool {
+    matches!(
+        event,
+        "site-status"
+            | "deployment-update"
+            | "activity"
+            | "components-progress"
+            | "runtime-progress"
+            | "mysql-progress"
+            | "app-build"
+            | "ai_chat"
+            | "ai_op"
+            | "ai_eval"
+    )
+}
+
 type Replies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 struct Connection {
     write: Mutex<tokio::io::WriteHalf<NamedPipeClient>>,
@@ -110,16 +128,7 @@ impl EngineClient {
                     break;
                 };
                 if let Some(event) = value.get("event").and_then(Value::as_str) {
-                    if matches!(
-                        event,
-                        "site-status"
-                            | "deployment-update"
-                            | "activity"
-                            | "components-progress"
-                            | "runtime-progress"
-                            | "mysql-progress"
-                            | "app-build"
-                    ) {
+                    if is_forwarded_event(event) {
                         let _ =
                             app.emit(event, value.get("payload").cloned().unwrap_or(Value::Null));
                     }
@@ -238,4 +247,22 @@ fn method_timeout(method: &str) -> Duration {
         | "inspect_project" => 3600,
         _ => 120,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_forwarded_event;
+
+    #[test]
+    fn ai_events_reach_the_ui() {
+        for event in ["ai_chat", "ai_op", "ai_eval"] {
+            assert!(is_forwarded_event(event), "{event} is not forwarded");
+        }
+    }
+
+    #[test]
+    fn hosting_events_still_reach_the_ui_and_unknown_events_do_not() {
+        assert!(is_forwarded_event("site-status"));
+        assert!(!is_forwarded_event("ai_unknown"));
+    }
 }

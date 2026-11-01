@@ -1,15 +1,68 @@
 # Hostify AI API implementation status
 
-The Tauri `ai_invoke` command forwards `ai_*` calls to the engine. The engine implements status, hardware, catalog, models, settings, owner-scoped conversation CRUD and export, and chat send/stop. `ai_model_delete` requires an exact `confirmName`; model load and unload use Ollama's keep-alive API.
+Everything here is implemented in the engine and covered by automated tests against a local fake Ollama. Real inference has not been verified: Ollama is not installed on this PC.
 
-`ai_chat_send` accepts `conversationId`, `content`, optional `model` and optional `regenerateMessageId`; it returns `opId`, `userMessageId` and `assistantMessageId` after persisting the user and streaming assistant messages. The model falls back to `defaultModel`. A regeneration ID must identify an assistant message in the conversation; a new user and assistant pair is appended. Validation and queue admission errors are returned synchronously. Runtime connection failures arrive asynchronously as a final `ai_chat` event with `status: "failed"` and error code `runtime_offline`.
+The Tauri `ai_invoke` command forwards `ai_*` calls to the engine. Pushed events reach the UI only if they are listed in `is_forwarded_event` in `src-tauri/src/engine.rs`; `ai_chat`, `ai_op` and `ai_eval` are listed.
 
-`ai_chat` events contain `opId`, `conversationId`, `messageId` and either a coalesced `delta` or `done: true` with `status` (`complete`, `stopped`, or `failed`), optional `error`, and optional `usage`. `ai_chat_stop` accepts `opId` and returns `{stopped: bool}`; partial assistant text is retained. Queue settings take effect when existing chat operations have drained.
+All AI methods act as the fixed local user `owner`. Clients cannot choose a user.
 
-`ai_model_pull` accepts a catalog `name` and returns `{opId}`; names outside the catalog return `invalid_input`. Pull progress is emitted as `ai_op` events with `opId`, `kind: "pull"`, `model`, `state: "running"`, optional numeric `completedBytes` and `totalBytes`, and optional runtime `status`. A final event has state `done`, `failed`, or `cancelled`; failures include an `error`. Operation states are persisted in the AI database. `ai_op_cancel` accepts `opId` and returns `{cancelled: bool}` for active pull operations.
+## Status, models and settings
 
-`ai_benchmark` accepts `{model}` and returns `{opId}` immediately. It sends a fixed short prompt through Ollama chat without saving a conversation. A final `ai_op` event has `kind: "benchmark"`, `model`, and `state: "done"` or `"failed"` (with `error`). On success, `promptTokens` and `outputTokens` appear only when Ollama reports their counts; `tokensPerSecond` is calculated from `eval_count` and nonzero `eval_duration` in nanoseconds and omitted if unavailable. Benchmark operations are not persisted or cancellable.
+The engine implements status, hardware, catalog, models, settings, and owner-scoped conversation CRUD and export. `ai_model_delete` requires an exact `confirmName`. Model load and unload use Ollama's keep-alive API.
 
-On Windows, `ai_hardware` enumerates display adapters from the registry. VRAM is null when unavailable; a DWORD fallback can be truncated, as noted in `notes`. Real inference has not been verified.
+On Windows, `ai_hardware` enumerates display adapters from the registry. VRAM is null when unavailable; a DWORD fallback can be truncated, as noted in `notes`.
 
-Milestone 2 is not wired: `ai_assistant_*` and `ai_eval_*` methods and assistant-aware chat are unavailable. The crate contains standalone assistant configuration defaults and bounds validation, prompt assembly, and marker parsing, covered by unit tests; these helpers do not yet affect runtime requests or persisted messages.
+## Chat
+
+`ai_chat_send` accepts `conversationId`, `content`, and optional `model`, `assistantId` and `regenerateMessageId`. It returns `opId`, `userMessageId` and `assistantMessageId` after saving the messages. Validation and queue admission errors are returned synchronously and save nothing. Runtime failures arrive as a final `ai_chat` event with `status: "failed"`.
+
+Model choice: the assistant's model, then `model`, then `defaultModel`.
+
+Assistant choice:
+
+* An explicit `assistantId` uses that assistant's latest published version. No published version returns `not_found`.
+* Without `assistantId`, a conversation that already has an assistant keeps using its latest published version. If that assistant was deleted or has no published version, the send continues as plain chat.
+* The conversation stores `assistantId` and `assistantVersion`.
+* Limits are clamped to the lower of the version's params and the current settings. The system prompt counts against the context budget.
+
+Regeneration: `regenerateMessageId` must be the last message and have role `assistant`, otherwise `invalid_input` (`not_found` for an unknown id). `content` is ignored and the preceding user message is used. The old reply is deleted and no new user message is added. `userMessageId` is the existing user message.
+
+`ai_chat` events contain `opId`, `conversationId`, `messageId` and either a `delta` or `done: true` with `status` (`complete`, `stopped`, `failed`), optional `error`, optional `usage`, and `result` for assistant replies. `ai_chat_stop` accepts `opId` and returns `{stopped: bool}`; partial text is kept.
+
+## Assistant replies
+
+Replies stream as they arrive. A line that could still become a marker is held back until it is complete, so `[[HANDOFF: reason]]` and `[[FALLBACK]]` are never shown or saved. Markers inside fenced code stay as text, and only the first marker counts.
+
+`result` is `{ kind: "answer" | "fallback" | "handoff", reason?, handoff?: { reason, summary } }`.
+
+* A reply that is only a marker shows the configured `fallback.message` or `handoff.message`.
+* With handoff disabled, the prompt does not offer the handoff marker, and a marker the model emits anyway is reported as `fallback`.
+* A stopped or failed reply keeps only released text and has no `result`.
+* Model output never authorizes an action.
+
+## Assistants
+
+`ai_assistants`, `ai_assistant {id}`, `ai_assistant_create {name, description?, template?}` (`template`: `customer_support`, `internal_knowledge`, `coding`, `writing`, `blank`), `ai_assistant_update_draft {id, draft, name?, description?}`, `ai_assistant_publish {id, note?}`, `ai_assistant_version {id, version}` returning `{version, config, createdAt, note}`, `ai_assistant_restore {id, version}`, `ai_assistant_delete {id, confirmName}`.
+
+An assistant includes `draftHasChanges`, and `versions` newest first. Publishing requires the model to be installed; a name without a tag means `:latest`. Published versions are immutable.
+
+## Testing an assistant
+
+`ai_assistant_test {id, target: "draft" | number, messages}` returns `{opId}` and saves nothing. The last message must have role `user`; the oldest messages are dropped to fit the context. It emits `ai_chat` events with `conversationId` and `messageId` set to null. Stop it with `ai_chat_stop`.
+
+## Evaluation
+
+`ai_eval_cases {assistantId}`, `ai_eval_case_upsert {assistantId, case}` (a blank or missing `id` creates a case), `ai_eval_case_delete {assistantId, id}`.
+
+`ai_eval_run {assistantId, target}` returns `{opId}` and emits `ai_eval` events:
+
+* After each case: `{opId, caseId, index, total, result}`
+* At the end: `{opId, done: true, status: "complete" | "stopped" | "failed", results, error?}`
+
+A result is `{caseId, passed, checks: [{name, passed, detail}], output}`. Finished results are kept when a run stops or fails. A case too large for the context fails its `input` check and the run continues. Checks only look for words and markers; they do not prove an answer is correct.
+
+## Pull and benchmark
+
+`ai_model_pull` accepts a catalog `name` and returns `{opId}`; other names return `invalid_input`. Progress is emitted as `ai_op` events with `opId`, `kind: "pull"`, `model`, `state: "running"`, optional `completedBytes` and `totalBytes`, and optional runtime `status`. A final event has state `done`, `failed` or `cancelled`. Operation states are saved in the AI database. `ai_op_cancel` accepts `opId` and returns `{cancelled: bool}`; it cancels pulls, chats, assistant tests and evaluations.
+
+`ai_benchmark` accepts `{model}` and returns `{opId}`. It sends a fixed short prompt without saving a conversation. A final `ai_op` event has `kind: "benchmark"`, `model`, and `state: "done"` or `"failed"`. `promptTokens` and `outputTokens` appear only when Ollama reports them. `tokensPerSecond` comes from `eval_count` and a nonzero `eval_duration`, and is omitted otherwise. Benchmarks are not saved or cancellable.

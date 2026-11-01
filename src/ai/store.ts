@@ -22,6 +22,8 @@ type State = {
     meta: Record<string, Meta>;
     ops: Record<string, Op>;
     chatOp?: string;
+    doneChatOps: string[];
+    startChat: (opId: string) => void;
     chatError?: string;
     booted: boolean;
     setWorkspace: (workspace: 'hosting' | 'ai') => void;
@@ -44,6 +46,8 @@ export const useAi = create<State>((set, get) => ({
     meta: {},
     ops: {},
     booted: false,
+    doneChatOps: [],
+    startChat: (opId) => set((state) => ({ chatOp: state.doneChatOps.includes(opId) ? undefined : opId, chatError: undefined })),
     setWorkspace: (workspace) => {
         set({ workspace });
         if (workspace === 'ai')
@@ -83,6 +87,7 @@ export const useAi = create<State>((set, get) => ({
                 void get().refresh(['models', 'catalog']);
         });
         await onAiChat((event) => {
+            if (!event.conversationId) return;
             set((state) => {
                 let conversation = state.conversation;
                 if (conversation && event.conversationId && conversation.id === event.conversationId) {
@@ -95,12 +100,15 @@ export const useAi = create<State>((set, get) => ({
                 }
                 return {
                     conversation,
+                    doneChatOps: event.done ? [...state.doneChatOps.filter(id => id !== event.opId), event.opId].slice(-20) : state.doneChatOps,
                     chatOp: event.done && state.chatOp === event.opId ? undefined : state.chatOp,
                     chatError: event.error?.code ?? state.chatError,
                 };
             });
-            if (event.done)
+            if (event.done) {
+                if (get().conversation?.id === event.conversationId) void get().open(event.conversationId);
                 void get().refresh(['conversations']);
+            }
         });
         await get().refresh();
     },

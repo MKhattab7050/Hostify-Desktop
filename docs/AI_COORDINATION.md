@@ -7,9 +7,9 @@ Status: Milestone 0/1 started 2026-11-01. Branch: `feature/windows-audit-fixes` 
 Claude drives the session and delegates to Codex through the Codex CLI plugin
 (`codex:codex-rescue`). Codex does not talk to Claude directly: Claude writes the
 task, Codex edits the shared working tree inside its ownership, Claude reviews
-the diff and screenshots. At the user's request (save Claude usage) Codex does
-most implementation, including frontend, following the UX direction below;
-Claude owns direction, review and copy fixes. Every handoff is logged at the end.
+the diff and screenshots. As of 2026-11-02, at the user's request, Claude and
+Codex share implementation about evenly, following the UX direction below;
+Claude also owns direction, review and copy fixes. Every handoff is logged at the end.
 
 ## Environment facts (checked 2026-11-01)
 
@@ -189,8 +189,15 @@ Evaluation set: `ai_eval_cases {assistantId}`, `ai_eval_case_upsert {assistantId
 `ai_eval_run {assistantId, target}` -> `{opId}`; results `{caseId, passed, checks: [{name, passed, detail}], output}`. Checks are string/marker checks only; the UI says they are not proof of correctness.
 
 Customer-support template defaults (editable): Egyptian Arabic, concise, "use only approved information, never invent prices, stock, delivery dates or promises, never claim to see order status (no live integration), hand off when unsure or for refunds/cancellations/complaints".
+
+Contract changes (Claude, 2026-11-02; details in AI_API.md): evaluation runs report through a new `ai_eval` event, not `ai_op`. `ai_assistant_update_draft` also takes optional `name` and `description`. Assistants return `draftHasChanges`. `ai_assistant_version` returns `{version, config, createdAt, note}`. `blank` is a valid template. Clients cannot pass `userId`. Regenerating replaces the last reply instead of appending a new pair.
 `n* 2026-11-01 Codex AI-A9: added transient chat benchmark with runtime-reported metrics, Windows registry display-adapter and VRAM detection, and named-pipe hosting coexistence coverage for fake_ollama HTTP 500 and connection drops. Offline verification: hostify-ai 20 passed (12 unit, 8 integration, 0 doc tests); ai_pipe 5 passed; desktop check passed. Existing hostify-core unused import warning remains. No real Ollama or model used; no commit.
 
 * 2026-11-01 Codex AI-B7: added an Assistants preview/editor, typed IPC wrappers, template and evaluation mock data, assistant selection in Chat, and unit/browser coverage. Verification: npm.cmd run lint passed; npm.cmd run build passed with Vite's chunk-size warning; npm.cmd run test:unit passed 27 tests; standalone npm.cmd run test:ui passed 12 hosting and 6 AI checks. The first UI run failed the new assistant check due to an event listener error; it was fixed before the passing rerun. Captured 16 preview screenshots in the requested m2 scratchpad. Real assistant IPC/inference is unverified: engine implementation is outside this task; the contract does not define metadata update parameters or the evaluation event envelope, and the frontend preview currently assumes both. Conventional formatting remains incomplete in the new editor and existing Chat module. No commit made.
 
 * 2026-11-01 Codex: partial M2 only: added standalone assistant config/template validation, prompt assembly and marker parsing with unit tests. Assistant tables, IPC, versioning, assistant-aware streaming and eval remain unimplemented. Offline verification: hostify-ai 24 passed (16 unit, 8 fake_ollama integration; 0 doc tests); ai_pipe 5 passed; desktop check passed. No Ollama or model used; no commit.
+
+* 2026-11-01 Codex AI-A11: added user-scoped assistants, immutable published versions and evaluation case storage and IPC, with bounds and confirmation checks and installed-model verification at publish. Offline verification: hostify-ai 24 passed (16 unit, 8 fake_ollama integration; 0 doc tests); ai_pipe 6 passed; desktop check passed. Local fake Ollama used for publish coverage; no real model or external network used. No commit.
+* 2026-11-01 Claude: stopped at the user's request. Cancelled AI-A12 mid-run (its edits are uncommitted and unverified) and the Ollama installer download. Handoff in docs/AI_HANDOFF.md.
+
+* 2026-11-02 Claude + Codex (AI-A13 to A16, AI-B8, AI-B9): finished Milestone 2 engine and frontend wiring after reviewing the cancelled A12 work. Codex: assistant streaming and marker handling, storage and IPC fixes, assistant chat, test and evaluation runs, regenerate, frontend contract fixes, component formatting. Claude: review, Arabic template repair, event forwarding function and test, docs, Assistants and Chat page formatting, evaluation editor comma fix, UI test fixes. Test doubles and mock data only; no real model or real desktop run. No commit. See docs/AI_HANDOFF.md for results and open items.

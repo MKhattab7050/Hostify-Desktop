@@ -70,7 +70,7 @@ export const aiAssistant = (id: string) => call<import('./types').Assistant>('ai
 export const aiAssistantCreate = (name: string, description?: string, template?: string) => call<import('./types').Assistant>('ai_assistant_create', { name, description, template });
 export const aiAssistantUpdateDraft = (id: string, draft: import('./types').AssistantConfig, name?: string, description?: string) => call<import('./types').Assistant>('ai_assistant_update_draft', { id, draft, name, description });
 export const aiAssistantPublish = (id: string, note?: string) => call<import('./types').Assistant>('ai_assistant_publish', { id, note });
-export const aiAssistantVersion = (id: string, version: number) => call<import('./types').AssistantConfig>('ai_assistant_version', { id, version });
+export const aiAssistantVersion = (id: string, version: number) => call<{ version: number; config: import('./types').AssistantConfig; createdAt: string; note?: string | null }>('ai_assistant_version', { id, version });
 export const aiAssistantRestore = (id: string, version: number) => call<import('./types').Assistant>('ai_assistant_restore', { id, version });
 export const aiAssistantDelete = (id: string, confirmName: string) => call<{ ok: boolean }>('ai_assistant_delete', { id, confirmName });
 export const aiAssistantTest = (id: string, target: 'draft' | number, messages: { role: string; content: string }[]) => call<{ opId: string }>('ai_assistant_test', { id, target, messages });

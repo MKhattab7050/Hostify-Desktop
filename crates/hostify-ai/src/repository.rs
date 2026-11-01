@@ -8,6 +8,8 @@ pub struct Conversation {
     pub id: String,
     pub title: String,
     pub model: Option<String>,
+    pub assistant_id: Option<String>,
+    pub assistant_version: Option<i64>,
     pub updated_at: String,
     pub message_count: u64,
 }
@@ -44,7 +46,7 @@ impl AiDatabase {
         user_id: &str,
         query: Option<&str>,
     ) -> Result<Vec<Conversation>, Error> {
-        let mut stmt = self.0.prepare("SELECT c.id,c.title,c.model,c.updated_at,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id AND m.user_id=c.user_id) FROM conversations c WHERE c.user_id=?1 AND (?2 IS NULL OR instr(lower(c.title),lower(?2))>0) ORDER BY c.updated_at DESC,c.id")?;
+        let mut stmt = self.0.prepare("SELECT c.id,c.title,c.model,c.updated_at,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id AND m.user_id=c.user_id),c.assistant_id,c.assistant_version FROM conversations c WHERE c.user_id=?1 AND (?2 IS NULL OR instr(lower(c.title),lower(?2))>0) ORDER BY c.updated_at DESC,c.id")?;
         let rows = stmt.query_map(params![user_id, query], |r| {
             Ok(Conversation {
                 id: r.get(0)?,
@@ -52,6 +54,8 @@ impl AiDatabase {
                 model: r.get(2)?,
                 updated_at: r.get(3)?,
                 message_count: r.get(4)?,
+                assistant_id: r.get(5)?,
+                assistant_version: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -87,6 +91,10 @@ impl AiDatabase {
             messages,
         }))
     }
+    pub fn set_conversation_assistant(&self, user: &str, id: &str, assistant: &str, version: i64, model: &str) -> Result<(), Error> {
+        self.0.execute("UPDATE conversations SET assistant_id=?3,assistant_version=?4,model=?5 WHERE user_id=?1 AND id=?2", params![user,id,assistant,version,model])?;
+        Ok(())
+    }
     pub fn rename_conversation(&self, user_id: &str, id: &str, title: &str) -> Result<bool, Error> {
         Ok(self.0.execute("UPDATE conversations SET title=?3,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id=?1 AND id=?2",params![user_id,id,title])? != 0)
     }
@@ -94,6 +102,12 @@ impl AiDatabase {
         Ok(self.0.execute(
             "DELETE FROM conversations WHERE user_id=?1 AND id=?2",
             params![user_id, id],
+        )? != 0)
+    }
+    pub fn delete_message(&self, user_id: &str, conversation_id: &str, id: &str) -> Result<bool, Error> {
+        Ok(self.0.execute(
+            "DELETE FROM messages WHERE user_id=?1 AND conversation_id=?2 AND id=?3",
+            params![user_id, conversation_id, id],
         )? != 0)
     }
     pub fn append_message(

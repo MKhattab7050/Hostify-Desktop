@@ -7,7 +7,7 @@ const nav=(p,name)=>p.getByRole('navigation',{name:'Main'}).getByRole('button',{
 async function test(name,fn){try{await fn();console.log('ok   '+name);passed++;}catch(e){console.error('FAIL '+name,e);process.exitCode=1;}}
 await test('workspace switch and missing Ollama',async()=>{const p=await open();await p.getByText('Ollama not found').waitFor();await p.getByRole('button',{name:'Check again'}).click();await p.context().close();});
 await test('download confirmation, progress and cancellation',async()=>{const p=await open();await nav(p,'Models');await p.getByRole('button',{name:'Download',exact:true}).first().click();await p.getByRole('dialog').getByText(/Download size/).waitFor();await p.getByRole('dialog').getByRole('button',{name:'Download'}).click();await p.getByText(/Downloading:/).waitFor();await p.getByRole('button',{name:'Cancel download'}).click();await p.getByText('cancelled',{exact:true}).waitFor();await p.context().close();});
-await test('chat streams and stops with Arabic direction',async()=>{const p=await open('?ai=ready');await nav(p,'Chat');await p.getByRole('button',{name:'New conversation'}).click();await p.getByLabel('Message').fill('Ù…Ø±Ø­Ø¨Ø§ Ø¨Ø§Ù„Ø¹Ø§Ù„Ù…');assert.equal(await p.getByLabel('Message').getAttribute('dir'),'auto');await p.getByRole('button',{name:'Send'}).click();await p.getByText('Ù…Ø±Ø­Ø¨Ø§ Ø¨Ø§Ù„Ø¹Ø§Ù„Ù…').waitFor();await p.getByRole('button',{name:'Stop'}).click();await p.getByText('stopped',{exact:true}).waitFor();await p.context().close();});
+await test('chat streams and stops with Arabic direction',async()=>{const p=await open('?ai=ready');await nav(p,'Chat');await p.getByRole('button',{name:'New conversation'}).click();await p.getByLabel('Message').fill('مرحبا بالعالم');assert.equal(await p.getByLabel('Message').getAttribute('dir'),'auto');await p.getByRole('button',{name:'Send'}).click();await p.getByText('مرحبا بالعالم').waitFor();await p.getByRole('button',{name:'Stop'}).click();await p.getByText('stopped',{exact:true}).waitFor();await p.context().close();});
 await test('chat menu keyboard and composer at 900x600',async()=>{const p=await open('?ai=ready');await p.setViewportSize({width:900,height:600});await nav(p,'Chat');await p.getByRole('button',{name:'Conversations',exact:true}).click();assert.equal(await p.getByPlaceholder('Search conversations').evaluate(e=>e.scrollWidth<=e.clientWidth),true);await p.getByRole('button',{name:'New conversation'}).click();assert.equal(await p.getByRole('button',{name:'Stop'}).count(),0);const composer=p.getByLabel('Message');const box=await composer.boundingBox();assert.ok(box && box.y+box.height<=600);const actions=p.getByRole('button',{name:'Conversation actions'});await actions.click();await p.getByRole('menuitem',{name:'Rename'}).waitFor();await p.keyboard.press('ArrowDown');assert.equal(await p.evaluate(()=>document.activeElement?.textContent),'Export Markdown');await p.keyboard.press('Escape');assert.equal(await actions.evaluate(e=>e===document.activeElement),true);await composer.fill('First');await composer.press('Shift+Enter');await composer.type('second');assert.equal(await composer.inputValue(),'First\nsecond');await composer.press('Enter');await p.getByRole('button',{name:'Stop'}).waitFor();await p.getByRole('button',{name:'Stop'}).click();await p.getByRole('button',{name:'Send'}).waitFor();await p.context().close();});
 await test('assistant template, handoff, publish and evaluations', async () => {
   const p = await open('?ai=ready');
@@ -20,12 +20,21 @@ await test('assistant template, handoff, publish and evaluations', async () => {
   await p.getByLabel('Test message').fill('I need a refund');
   await p.getByRole('button', { name: 'Send test' }).click();
   await p.getByText('Handoff', { exact: true }).waitFor();
+  await p.getByLabel('Test message').fill('Another question');
+  await p.getByRole('button', { name: 'Send test' }).click();
+  await p.getByText('Answer', { exact: true }).waitFor();
+  assert.equal(await p.getByText('I need a refund', { exact: true }).count(), 1);
+  assert.equal(await p.getByText('Another question', { exact: true }).count(), 1);
   await p.getByRole('tab', { name: 'Versions' }).click();
   await p.getByRole('button', { name: 'Publish', exact: true }).click();
   await p.getByRole('dialog').getByRole('button', { name: 'Publish' }).click();
   await p.getByText(/Chat and API use published v1/).waitFor();
   await p.getByRole('tab', { name: 'Evaluate' }).click();
   await p.getByRole('button', { name: 'Add case' }).click();
+  assert.equal(await p.getByRole('button', { name: 'Run all' }).isDisabled(), true);
+  await p.getByRole('button', { name: 'Save case' }).click();
+  await p.getByText('Input is required.').waitFor();
+  assert.equal(await p.getByRole('button', { name: 'Run all' }).isDisabled(), true);
   await p.getByLabel('Input').fill('refund');
   await p.getByLabel('Expected kind').selectOption('handoff');
   await p.getByRole('button', { name: 'Save case' }).click();
@@ -35,6 +44,39 @@ await test('assistant template, handoff, publish and evaluations', async () => {
   await p.getByRole('button', { name: 'Save case' }).click();
   await p.getByRole('button', { name: 'Run all' }).click();
   await p.getByText('Fail', { exact: true }).waitFor();
+  await p.context().close();
+});
+await test('an unsaved evaluation case is not stored', async () => {
+  const p = await open('?ai=ready');
+  await nav(p, 'Assistants');
+  await p.getByRole('button', { name: 'Create assistant' }).click();
+  await p.getByRole('button', { name: 'Customer support (recommended)' }).click();
+  await p.getByLabel('Name', { exact: true }).fill('Unsaved case check');
+  await p.getByText('Saved', { exact: true }).waitFor();
+  await p.getByRole('tab', { name: 'Evaluate' }).click();
+  await p.getByRole('button', { name: 'Add case' }).click();
+  await p.getByLabel('Input').fill('never saved');
+  await p.getByRole('button', { name: '← Assistants' }).click();
+  await p.getByText('Unsaved case check').click();
+  await p.getByRole('tab', { name: 'Evaluate' }).click();
+  await p.getByRole('button', { name: 'Add case' }).waitFor();
+  assert.equal(await p.getByLabel('Input').count(), 0);
+  await p.context().close();
+});
+await test('must include accepts several comma separated words', async () => {
+  const p = await open('?ai=ready');
+  await nav(p, 'Assistants');
+  await p.getByRole('button', { name: 'Create assistant' }).click();
+  await p.getByRole('button', { name: 'Customer support (recommended)' }).click();
+  await p.getByRole('tab', { name: 'Evaluate' }).click();
+  await p.getByRole('button', { name: 'Add case' }).click();
+  await p.getByLabel('Input').fill('hello');
+  const field = p.getByLabel('Must include (comma separated)');
+  await field.pressSequentially('one, two');
+  assert.equal(await field.inputValue(), 'one, two');
+  await p.getByRole('button', { name: 'Save case' }).click();
+  await p.getByRole('button', { name: 'Add case' }).and(p.locator(':enabled')).waitFor();
+  assert.equal(await field.inputValue(), 'one, two');
   await p.context().close();
 });
 await test('no console errors',async()=>assert.deepEqual(errors,[]));

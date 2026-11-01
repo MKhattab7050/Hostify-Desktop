@@ -1,6 +1,8 @@
 ﻿import { templateConfig, validateDraft } from './assistants';
 import type { Assistant, AssistantConfig, EvalCase, EvalResult } from './types';
 
+const pending = new Map<string, () => void>();
+export function stopMockAssistant(opId: string) { pending.get(opId)?.(); }
 const now = () => new Date().toISOString();
 const support = templateConfig('customer_support');
 const initial = (id: string, name: string, template: string, published: boolean): Assistant => ({
@@ -20,7 +22,7 @@ const answer = (input: string) => /refund|استرجاع/i.test(input)
   ? { text: 'هحوّل طلبك لفريق الدعم.', result: { kind: 'handoff', reason: 'refund', handoff: { reason: 'refund', summary: 'Customer requested a refund.' } } }
   : { text: 'This is a sample answer from the preview.', result: { kind: 'answer' } };
 
-export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: (event: string, data: unknown) => void, installed: string[], maxTokens: number): unknown {
+export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: (event: string, data: unknown) => void, installed: string[], maxTokens: number, maxCtx: number): unknown {
   const id = String(args.id ?? args.assistantId ?? '');
   switch (cmd) {
     case 'ai_assistants': return assistants;
@@ -44,7 +46,7 @@ export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: 
     }
     case 'ai_assistant_publish': {
       const item = find(id);
-      const errors = validateDraft(item.draft, installed, maxTokens);
+      const errors = validateDraft(item.draft, installed, maxTokens, maxCtx);
       if (errors.length) throw { code: 'invalid_input', message: errors.join(' ') };
       const version = (item.publishedVersion ?? 0) + 1;
       (versions[id] ??= {})[version] = structuredClone(item.draft);
@@ -53,7 +55,13 @@ export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: 
       item.draftHasChanges = false;
       return item;
     }
-    case 'ai_assistant_version': return versions[id]?.[Number(args.version)];
+    case 'ai_assistant_version': {
+      const version = Number(args.version);
+      const metadata = find(id).versions.find(entry => entry.version === version);
+      const config = versions[id]?.[version];
+      if (!metadata || !config) throw { code: 'not_found', message: 'Version not found.' };
+      return { ...metadata, config };
+    }
     case 'ai_assistant_restore': {
       const item = find(id);
       item.draft = structuredClone(versions[id][Number(args.version)]);
@@ -77,12 +85,13 @@ export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: 
     case 'ai_assistant_test': {
       const item = find(id);
       const config = args.target === 'draft' ? item.draft : versions[id]?.[Number(args.target)];
-      if (!config || validateDraft(config, installed, maxTokens).length) throw { code: 'invalid_input', message: 'Assistant configuration is invalid or its model is missing.' };
+      if (!config || validateDraft(config, installed, maxTokens, maxCtx).length) throw { code: 'invalid_input', message: 'Assistant configuration is invalid or its model is missing.' };
       const messages = args.messages as { content: string }[];
       const output = answer(messages[messages.length - 1]?.content ?? '');
       const opId = crypto.randomUUID();
-      setTimeout(() => emit('ai_chat', { opId, delta: output.text }), 100);
-      setTimeout(() => emit('ai_chat', { opId, done: true, status: 'complete', result: output.result }), 250);
+      pending.set(opId, () => { pending.delete(opId); emit('ai_chat', { opId, conversationId: null, messageId: null, done: true, status: 'stopped' }); });
+      setTimeout(() => { if (pending.has(opId)) emit('ai_chat', { opId, conversationId: null, messageId: null, delta: output.text }); }, 100);
+      setTimeout(() => { if (pending.delete(opId)) emit('ai_chat', { opId, conversationId: null, messageId: null, done: true, status: 'complete', result: output.result }); }, 250);
       return { opId };
     }
     case 'ai_eval_run': {
@@ -96,7 +105,10 @@ export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: 
         ];
         return { caseId: test.id, passed: checks.every(check => check.passed), checks, output: output.text };
       });
-      setTimeout(() => emit('ai_eval', { opId, done: true, results }), 150);
+      const finished: EvalResult[] = [];
+      pending.set(opId, () => { pending.delete(opId); emit('ai_eval', { opId, done: true, status: 'stopped', results: finished }); });
+      results.forEach((result, index) => setTimeout(() => { if (pending.has(opId)) { finished.push(result); emit('ai_eval', { opId, caseId: result.caseId, index, total: results.length, result }); } }, 100 * (index + 1)));
+      setTimeout(() => { if (pending.delete(opId)) emit('ai_eval', { opId, done: true, status: 'complete', results: finished }); }, 100 * (results.length + 1));
       return { opId };
     }
     default: throw { code: 'internal', message: `Preview command unavailable: ${cmd}` };
