@@ -285,7 +285,7 @@ impl Manager {
                 }
             }
         }
-        text
+        hostify_core::diagnostics::redact(&text)
     }
     pub fn error_log(&self) -> String {
         self.redact(
@@ -1286,6 +1286,16 @@ mod tests {
         let store = Store::open(tmp.path().into()).unwrap();
         let m = Manager::new(store, Arc::new(Memory::default()), Arc::new(TestSealer));
         (tmp, m)
+    }
+    #[test]
+    fn mysql_logs_scrub_unknown_credential_shapes() {
+        let (_tmp, manager) = fixture();
+        let output =
+            manager.redact("Authorization: Bearer abc redis://:pw@localhost:6379 password=short");
+        assert!(!output.contains("abc"));
+        assert!(!output.contains(":pw@"));
+        assert!(!output.contains("short"));
+        assert!(output.contains("localhost:6379"));
     }
     #[test]
     fn names() {

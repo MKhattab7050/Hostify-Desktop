@@ -15,7 +15,7 @@ import {
   Server,
   Trash2,
   Zap,
-  SlidersHorizontal,
+  LayoutTemplate,
 } from "lucide-react";
 import { useStore } from "../store";
 import { api, isTauri, onFileDrop } from "../lib/api";
@@ -27,6 +27,7 @@ import { RuntimeInstall, RUNTIME_NAMES } from "../pages/Runtimes";
 import { AppConfigForm } from "./AppConfigForm";
 import { BuildPanel } from "./BuildPanel";
 import { FastPublish } from "./FastPublish";
+import { TemplatePicker } from "./TemplatePicker";
 import type {
   AppConfig,
   DnsPlan,
@@ -74,7 +75,9 @@ export function PublishWizard() {
   const [createdSite, setCreatedSite] = useState<Site | undefined>(existing);
   const [hostname, setHostname] = useState(existing?.publishHostname ?? "");
 
-  const [mode, setMode] = useState<"fast" | "standard" | null>(null);
+  const wizardStart = useStore((s) => s.wizardStart);
+  // An existing website goes straight to its domain step; a new one starts with its source.
+  const [mode, setMode] = useState<"fast" | "standard" | "template" | null>(existing ? "standard" : wizardStart === "template" ? "template" : null);
   const [step, setStep] = useState(existing ? 8 : 1);
 
   const [state, setState] = useState<NewSiteState>({
@@ -158,26 +161,30 @@ export function PublishWizard() {
     }
   }
 
-  if (mode === null) {
+  if (mode === null || mode === "template") {
     return (
-      <Modal title="How would you like to publish?" wide onClose={closeWizard}>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <button type="button" onClick={() => setMode("fast")}
-            className="press rounded-card border-2 border-kelp bg-kelpsoft p-5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kelp">
-            <Zap size={26} className="mb-4 text-kelp" aria-hidden />
-            <div className="text-xl font-bold">Fast Publish</div>
-            <p className="mt-2 text-[13px] text-ink2">Choose your project and domain. Hostify prepares and verifies the site, and performs approved safe fixes.</p>
-            <p className="mt-4 text-[12px] font-medium text-kelp">Recommended for a quick, safe launch</p>
-          </button>
-          <button type="button" onClick={() => setMode("standard")}
-            className="press rounded-card border-2 border-line bg-panel p-5 text-left hover:border-kelp focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-kelp">
-            <SlidersHorizontal size={26} className="mb-4 text-ink2" aria-hidden />
-            <div className="text-xl font-bold">Standard Publish</div>
-            <p className="mt-2 text-[13px] text-ink2">Configure the runtime, build, database, environment, health checks and domain in detail.</p>
-            <p className="mt-4 text-[12px] font-medium text-ink2">Advanced control, same secure deployment engine</p>
-          </button>
-        </div>
-        <p className="mt-4 text-[13px] text-ink3">Both modes require verified local health, explicit code trust, and permission before changing Cloudflare DNS.</p>
+      <Modal title={mode === "template" ? "Start from a template" : "New website"} wide onClose={closeWizard}>
+        {mode === "template" ? <TemplatePicker onBack={() => setMode(null)} /> : <>
+          <p className="mb-4 text-ink2">Start with where the website comes from. Hostify runs it on this PC first; publishing to a domain is a later step you approve.</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <button type="button" onClick={() => setMode("standard")}
+              className="press rounded-card border-2 border-brand bg-brandsoft p-4 text-start">
+              <FolderOpen size={22} className="mb-3 text-brand" aria-hidden />
+              <div className="text-[17px] font-semibold">A folder or ZIP</div>
+              <p className="mt-1 text-[13px] text-ink2">Hostify detects whether it's a static site, Node.js or PHP, and you can correct it. Each step says what will run or change.</p>
+            </button>
+            <button type="button" onClick={() => setMode("template")}
+              className="press rounded-card border-2 border-line bg-panel p-4 text-start hover:border-linestrong">
+              <LayoutTemplate size={22} className="mb-3 text-ink2" aria-hidden />
+              <div className="text-[17px] font-semibold">A starter template</div>
+              <p className="mt-1 text-[13px] text-ink2">Small built-in websites and apps to begin from. Nothing is downloaded.</p>
+            </button>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+            <p className="max-w-[52ch] text-[13px] text-ink2"><strong className="text-ink">Fast Publish</strong> puts project and domain on one screen with safe defaults. It still asks before running code or changing DNS.</p>
+            <Button onClick={() => setMode("fast")}><Zap size={14} aria-hidden />Use Fast Publish</Button>
+          </div>
+        </>}
       </Modal>
     );
   }
@@ -456,7 +463,7 @@ function Step1Import({
         >
           {state.sourceReport.ok ? (
             <p className="flex items-center gap-2 font-medium">
-              <CheckCircle2 size={16} className="text-kelp" aria-hidden />
+              <CheckCircle2 size={16} className="text-ok" aria-hidden />
               {fmtFiles(state.sourceReport.fileCount)}, {fmtBytes(state.sourceReport.sizeBytes)}
               {state.sourceReport.hasIndex ? "" : ". Note: no index.html or index.php found at root"}
             </p>
@@ -1113,7 +1120,7 @@ function Step6EnvVars({
           ))}
         </ul>
       ) : state.projectReport?.dotenvNames?.length ? (
-        <p className="rounded-ctl bg-kelpsoft p-3 text-[13px] text-kelp">
+        <p className="rounded-ctl bg-panel2 p-3 text-[13px] text-ink2">
           Detected <strong>.env</strong> in your project ({state.projectReport.dotenvNames.join(", ")}). Hostify will automatically import these variables and configure database credentials for you.
         </p>
       ) : (
@@ -1260,7 +1267,7 @@ function Step7LocalPreview({
   return (
     <div className="grid gap-4">
       <div className="flex items-center gap-3">
-        <CheckCircle2 className="shrink-0 text-kelp" size={20} aria-hidden />
+        <CheckCircle2 className="shrink-0 text-ok" size={20} aria-hidden />
         <div className="min-w-0">
           <p className="font-semibold">{created.name} is installed locally</p>
           <p className="selectable truncate font-mono text-[13px] text-ink2">{created.localUrl}</p>
@@ -1509,6 +1516,9 @@ function Step9Publish({
             setConsent(false);
           }}
         />
+        {isActive(dep.state) && (
+          <p className="mt-3 text-[13px] text-ink3">You can close this window. Publishing continues in the hosting engine; follow it on the website's Deployments tab.</p>
+        )}
       </div>
     );
   }
@@ -1571,7 +1581,7 @@ function Step9Publish({
       {preflight && <Disclosure title="Local safety and health checks">
         <ul className="mt-2 grid gap-2 text-[13px]">
           {preflight.checks.map((check) => <li key={check.key} className="flex items-start gap-2">
-            {check.passed ? <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-kelp" /> :
+            {check.passed ? <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-ok" /> :
               <AlertTriangle size={15} className="mt-0.5 shrink-0 text-buoy" />}
             <span><strong>{check.key}</strong>: {check.detail}</span>
           </li>)}

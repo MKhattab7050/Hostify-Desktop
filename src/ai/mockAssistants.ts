@@ -1,0 +1,105 @@
+﻿import { templateConfig, validateDraft } from './assistants';
+import type { Assistant, AssistantConfig, EvalCase, EvalResult } from './types';
+
+const now = () => new Date().toISOString();
+const support = templateConfig('customer_support');
+const initial = (id: string, name: string, template: string, published: boolean): Assistant => ({
+  id, userId: 'owner', name, description: published ? 'Help customers with common questions.' : 'A draft assistant.', template,
+  draft: templateConfig(template), draftUpdatedAt: now(), publishedVersion: published ? 1 : null,
+  versions: published ? [{ version: 1, createdAt: now(), note: 'Initial version' }] : [], draftHasChanges: false,
+});
+let assistants = [initial('support', 'Customer support', 'customer_support', true), initial('draft', 'Writing assistant', 'writing', false)];
+const versions: Record<string, Record<number, AssistantConfig>> = { support: { 1: structuredClone(support) } };
+const cases: Record<string, EvalCase[]> = { support: [{ id: 'refund', input: 'I need a refund', expect: { kind: 'handoff', mustInclude: [], mustNotInclude: [] } }] };
+const find = (id: string) => {
+  const assistant = assistants.find(item => item.id === id);
+  if (!assistant) throw { code: 'not_found', message: 'Assistant not found.' };
+  return assistant;
+};
+const answer = (input: string) => /refund|استرجاع/i.test(input)
+  ? { text: 'هحوّل طلبك لفريق الدعم.', result: { kind: 'handoff', reason: 'refund', handoff: { reason: 'refund', summary: 'Customer requested a refund.' } } }
+  : { text: 'This is a sample answer from the preview.', result: { kind: 'answer' } };
+
+export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: (event: string, data: unknown) => void, installed: string[], maxTokens: number): unknown {
+  const id = String(args.id ?? args.assistantId ?? '');
+  switch (cmd) {
+    case 'ai_assistants': return assistants;
+    case 'ai_assistant': return find(id);
+    case 'ai_assistant_create': {
+      const template = String(args.template ?? 'blank');
+      const item = initial(crypto.randomUUID(), String(args.name), template, false);
+      item.description = String(args.description ?? '');
+      item.draft = templateConfig(template, installed[0] ?? '');
+      assistants = [item, ...assistants];
+      return item;
+    }
+    case 'ai_assistant_update_draft': {
+      const item = find(id);
+      item.draft = structuredClone(args.draft as AssistantConfig);
+      item.name = String(args.name ?? item.name);
+      item.description = String(args.description ?? item.description);
+      item.draftUpdatedAt = now();
+      item.draftHasChanges = true;
+      return item;
+    }
+    case 'ai_assistant_publish': {
+      const item = find(id);
+      const errors = validateDraft(item.draft, installed, maxTokens);
+      if (errors.length) throw { code: 'invalid_input', message: errors.join(' ') };
+      const version = (item.publishedVersion ?? 0) + 1;
+      (versions[id] ??= {})[version] = structuredClone(item.draft);
+      item.versions.unshift({ version, createdAt: now(), note: String(args.note ?? '') });
+      item.publishedVersion = version;
+      item.draftHasChanges = false;
+      return item;
+    }
+    case 'ai_assistant_version': return versions[id]?.[Number(args.version)];
+    case 'ai_assistant_restore': {
+      const item = find(id);
+      item.draft = structuredClone(versions[id][Number(args.version)]);
+      item.draftHasChanges = true;
+      return item;
+    }
+    case 'ai_assistant_delete':
+      if (find(id).name !== args.confirmName) throw { code: 'invalid_input', message: 'Name does not match.' };
+      assistants = assistants.filter(item => item.id !== id);
+      return { ok: true };
+    case 'ai_eval_cases': return cases[id] ?? [];
+    case 'ai_eval_case_upsert': {
+      const input = args.case as EvalCase;
+      const item = { ...input, id: input.id || crypto.randomUUID() };
+      cases[id] = [...(cases[id] ?? []).filter(c => c.id !== item.id), item];
+      return item;
+    }
+    case 'ai_eval_case_delete':
+      cases[String(args.assistantId)] = (cases[String(args.assistantId)] ?? []).filter(c => c.id !== args.id);
+      return { ok: true };
+    case 'ai_assistant_test': {
+      const item = find(id);
+      const config = args.target === 'draft' ? item.draft : versions[id]?.[Number(args.target)];
+      if (!config || validateDraft(config, installed, maxTokens).length) throw { code: 'invalid_input', message: 'Assistant configuration is invalid or its model is missing.' };
+      const messages = args.messages as { content: string }[];
+      const output = answer(messages[messages.length - 1]?.content ?? '');
+      const opId = crypto.randomUUID();
+      setTimeout(() => emit('ai_chat', { opId, delta: output.text }), 100);
+      setTimeout(() => emit('ai_chat', { opId, done: true, status: 'complete', result: output.result }), 250);
+      return { opId };
+    }
+    case 'ai_eval_run': {
+      const opId = crypto.randomUUID();
+      const results: EvalResult[] = (cases[id] ?? []).map(test => {
+        const output = answer(test.input);
+        const checks = [
+          { name: 'Kind', passed: output.result.kind === test.expect.kind, detail: `Expected ${test.expect.kind}, got ${output.result.kind}.` },
+          ...(test.expect.mustInclude ?? []).map(word => ({ name: 'Must include', passed: output.text.includes(word), detail: word })),
+          ...(test.expect.mustNotInclude ?? []).map(word => ({ name: 'Must not include', passed: !output.text.includes(word), detail: word })),
+        ];
+        return { caseId: test.id, passed: checks.every(check => check.passed), checks, output: output.text };
+      });
+      setTimeout(() => emit('ai_eval', { opId, done: true, results }), 150);
+      return { opId };
+    }
+    default: throw { code: 'internal', message: `Preview command unavailable: ${cmd}` };
+  }
+}
+

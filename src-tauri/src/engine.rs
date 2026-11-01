@@ -180,12 +180,11 @@ impl EngineClient {
         };
         // Never replay mutations after an ambiguous failure. Replies belong to a
         // connection, so a late old response cannot affect a reconnected client.
-        let result = match timeout(Duration::from_secs(120), request).await {
+        let result = match timeout(method_timeout(method), request).await {
             Ok(result) => result,
             Err(_) => {
-                connection.disconnect().await;
                 Err(
-                    "Hosting engine request timed out; check the operation status before retrying"
+                    "Hosting engine request timed out; the operation may still be running. Check its status or activity before retrying"
                         .into(),
                 )
             }
@@ -217,4 +216,26 @@ impl EngineClient {
         }
         result
     }
+}
+
+fn method_timeout(method: &str) -> Duration {
+    Duration::from_secs(match method {
+        m if m.starts_with("ai_") => 30,
+        "build_app"
+        | "mysql_setup"
+        | "install_runtime"
+        | "publish_site"
+        | "ensure_components"
+        | "backup_database"
+        | "restore_database"
+        | "create_site_snapshot"
+        | "restore_site_snapshot"
+        | "verify_site_snapshot"
+        | "export_site_snapshot"
+        | "add_site"
+        | "update_site_files"
+        | "validate_source"
+        | "inspect_project" => 3600,
+        _ => 120,
+    })
 }

@@ -118,7 +118,7 @@ export function FastPublish({ initialSite, onDone, onStandard }: { initialSite?:
     let alive = true;
     void api.getDeployment(id).then((d) => {
       if (alive && d && d.state !== "rolled_back") { setLocalDeployment(d); setDeployment(d); setPhase("tracking"); }
-    }).catch(() => {});
+    }).catch((e) => { if (alive) setError(`Couldn't load publishing status: ${(e as Error).message}`); });
     return () => { alive = false; };
   }, [initialSite?.publishDeploymentId, setDeployment]);
 
@@ -312,7 +312,7 @@ export function FastPublish({ initialSite, onDone, onStandard }: { initialSite?:
           <ol className="mt-2 grid gap-2 text-[13px]">
             {history.map((entry, index) => <li key={index} className="flex gap-2">
               {entry.status === "failed" ? <AlertTriangle size={14} className="mt-0.5 shrink-0 text-buoy" /> :
-                <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-kelp" />}
+                <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-ok" />}
               <span><strong>{entry.step}:</strong> {entry.detail}</span>
             </li>)}
           </ol>
@@ -409,7 +409,7 @@ export function FastPublish({ initialSite, onDone, onStandard }: { initialSite?:
             <ol className="mt-2 grid gap-2 text-[13px]">
               {history.map((entry, i) => <li key={i} className="flex gap-2">
                 {entry.status === "running" ? <Loader2 size={14} className="spin mt-0.5 shrink-0" /> :
-                  entry.status === "failed" ? <AlertTriangle size={14} className="mt-0.5 shrink-0 text-buoy" /> : <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-kelp" />}
+                  entry.status === "failed" ? <AlertTriangle size={14} className="mt-0.5 shrink-0 text-buoy" /> : <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-ok" />}
                 <span><strong>{entry.step}:</strong> {entry.detail}</span></li>)}
             </ol>
           </Disclosure>}

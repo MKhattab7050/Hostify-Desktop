@@ -1,6 +1,6 @@
 import type { PublishPreflight, PublishDiagnostic, GuardianStatus, SiteSnapshot, SiteSnapshotSchedule, AppTemplate, DoctorReport, SecurityPosture, GithubSource, GithubPendingPush,
   ActivityEntry, AppConfig, AppSettings, AppStatus, BuildStatus, CloudflareAccount, DatabaseBackup, DatabaseConnection, Deployment, DnsPlan, Domain, DomainCheck,
-  EngineStatus, EnvVar, ComponentName, LogStream, ManagedDatabase, MysqlStatus, ProjectReport, RuntimeKind, RuntimeStatus, Site, SiteKind, SourceKind, SourceReport, SystemStats, TunnelHealth,
+  EngineStatus, EnvVar, ComponentName, LogStream, ManagedDatabase, MysqlStatus, ProjectReport, RuntimeKind, RuntimeStatus, Site, SiteKind, SourceKind, SiteHealth, SourceReport, SystemStats, TunnelHealth,
 } from "./types";
 import { mock } from "./mock";
 
@@ -97,6 +97,8 @@ export const api = {
   restoreSiteSnapshot: (siteId: string, snapshotId: string, confirmName: string) =>
     call<{ restored: boolean; requiresBuild: boolean; pendingRelease?: string; includesDatabase: false }>("restore_site_snapshot",
       { siteId, snapshotId, confirmName }),
+  deleteSiteSnapshot: (siteId: string, snapshotId: string) => call<{ deleted: boolean }>("delete_site_snapshot", { siteId, snapshotId }),
+  siteHealth: (siteId: string) => call<SiteHealth>("site_health", { siteId }),
   guardianStatus: (siteId: string) => call<GuardianStatus>("guardian_status", { siteId }),
   guardianEnable: (siteId: string, enabled: boolean) => call<GuardianStatus>("guardian_enable", { siteId, enabled }),
   guardianCheckNow: (siteId: string) => call<GuardianStatus>("guardian_check_now", { siteId }),

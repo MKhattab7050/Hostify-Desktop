@@ -98,6 +98,7 @@ async fn pipe_lifecycle_with_fake_runtime() {
         json!([])
     );
     let status = call(&mut client, 20, "engine_status", json!({})).await;
+    assert_eq!(status["version"], "2.0.0-rc.1");
     assert_eq!(status["dataDir"], store.root.to_string_lossy().as_ref());
     assert_eq!(
         status["binDir"],
@@ -553,4 +554,120 @@ async fn runtime_ipc_rejects_unknown_versions_without_global_locks() {
     drop(operations);
     drop(publishing);
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn pending_request_does_not_block_ping_or_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_with_probe(dir.path().join("data"), Arc::new(Probe)).unwrap();
+    let engine = Engine::new(store.clone(), Arc::new(Fake::default()), false);
+    let guard = engine.operations.lock().await;
+    let name = format!(r"\\.\pipe\hostify-test-{}", uuid::Uuid::new_v4());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(pipe::serve(name.clone(), engine.clone(), rx));
+    let client = loop {
+        if let Ok(client) = tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
+            break client;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let mut client = BufReader::new(client);
+    call(&mut client, 1, "subscribe", json!({})).await;
+    client.get_mut().write_all(b"{\"id\":2,\"method\":\"add_site\",\"params\":{}}\n{\"id\":3,\"method\":\"ping\",\"params\":{}}\n").await.unwrap();
+    store.emit("activity", json!({"test":true}));
+    let mut got_ping = false;
+    let mut got_event = false;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !got_ping || !got_event {
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == 3 {
+                assert_eq!(v["result"], "pong");
+                got_ping = true;
+            }
+            if v["event"] == "activity" {
+                got_event = true;
+            }
+        }
+    })
+    .await
+    .expect("ping and event must arrive while add_site is blocked");
+    drop(guard);
+    tx.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[derive(Default)]
+struct SlowStop {
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+#[async_trait]
+impl SiteRuntime for SlowStop {
+    async fn start_site(&self, _: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+    async fn stop_site(&self, _: &str) -> Result<(), String> {
+        self.started.notify_one();
+        self.resume.notified().await;
+        Ok(())
+    }
+    async fn start_tunnel(&self, _: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+    async fn stop_tunnel(&self) -> Result<(), String> {
+        Ok(())
+    }
+    async fn site_responds(&self, _: u16) -> Result<bool, String> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn disconnected_client_does_not_cancel_pending_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_with_probe(dir.path().join("data"), Arc::new(Probe)).unwrap();
+    store.db().unwrap().execute("INSERT INTO websites(id,name,source_path,local_port,created_at,updated_at,kind) VALUES('s','site','x',9010,'now','now','static')", []).unwrap();
+    let runtime = Arc::new(SlowStop::default());
+    let engine = Engine::new(store.clone(), runtime.clone(), false);
+    let name = format!(r"\\.\pipe\hostify-disconnect-test-{}", uuid::Uuid::new_v4());
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(pipe::serve(name.clone(), engine.clone(), rx));
+    let mut client = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Ok(client) = tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
+                break client;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.write_all(b"{\"id\":1,\"method\":\"remove_site\",\"params\":{\"id\":\"s\",\"deleteFiles\":false}}\n").await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        runtime.started.notified(),
+    )
+    .await
+    .unwrap();
+    let owners = Arc::strong_count(&engine);
+    drop(client);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while Arc::strong_count(&engine) >= owners {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session must observe the disconnect before resuming the mutation");
+    runtime.resume.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while store.site("s").is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("site removal must complete after disconnect");
+    shutdown.send(true).unwrap();
+    server.await.unwrap().unwrap();
 }

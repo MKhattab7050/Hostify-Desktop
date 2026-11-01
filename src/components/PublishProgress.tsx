@@ -16,7 +16,7 @@ function Countdown({ to }: { to?: string }) {
 
 function StageIcon({ state }: { state: Stage["state"] }) {
   const base = "relative z-10 grid h-7 w-7 shrink-0 place-items-center rounded-full border-2";
-  if (state === "done") return <span className={cx(base, "border-kelp bg-kelp text-kelpink")}><Check size={14} strokeWidth={3} aria-hidden /></span>;
+  if (state === "done") return <span className={cx(base, "border-ok bg-ok text-panel")}><Check size={14} strokeWidth={3} aria-hidden /></span>;
   if (state === "failed") return <span className={cx(base, "border-buoy bg-panel text-buoy")}><X size={14} strokeWidth={3} aria-hidden /></span>;
   if (state === "running") return <span className={cx(base, "pulse border-kelp bg-panel text-kelp")}><Loader2 size={14} className="spin" aria-hidden /></span>;
   if (state === "waiting") return <span className={cx(base, "pulse border-lantern bg-panel text-lantern")}><span className="h-2 w-2 rounded-full bg-current" /></span>;
@@ -52,7 +52,7 @@ function Checks({ checks }: { checks: VerifyCheck[] }) {
     <ul className="mt-2 grid gap-1.5 rounded-ctl bg-chalk p-3 text-[13px]">
       {checks.map((c) => (
         <li key={c.key} className="flex items-start gap-2">
-          <span className={cx("mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full", c.state === "passed" ? "bg-kelp" : c.state === "failed" ? "bg-buoy" : "bg-linestrong")} aria-hidden />
+          <span className={cx("mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full", c.state === "passed" ? "bg-ok" : c.state === "failed" ? "bg-buoy" : "bg-linestrong")} aria-hidden />
           <span className="min-w-0"><span className="font-medium">{c.label}</span><span className="sr-only">: {c.state}</span>
             {c.detail && <span className="selectable block break-words text-ink2">{c.detail}</span>}</span>
         </li>))}
@@ -65,13 +65,14 @@ export function PublishProgress({ deployment, onRepublish, onDone }: { deploymen
   const setDeployment = useStore((s) => s.setDeployment); const toast = useStore((s) => s.toast); const refresh = useStore((s) => s.refresh);
   const tunnels = useStore((s) => s.tunnels);
   const d = deployment; const v = d.verification; const host = d.hostname;
+  const [pollError, setPollError] = useState<string>();
   const [busy, setBusy] = useState<"retry" | "cancel">(); const [unpublish, setUnpublish] = useState(false);
   const active = isActive(d.state);
 
   // Events drive this view. The slow poll only covers an event lost while the pipe reconnected.
   useEffect(() => {
     if (!active) return;
-    const t = setInterval(() => { api.getDeployment(d.id).then(setDeployment).catch(() => {}); }, 4000);
+    const t = setInterval(() => { api.getDeployment(d.id).then((next) => { setDeployment(next); setPollError(undefined); }).catch((e) => setPollError((e as Error).message)); }, 4000);
     return () => clearInterval(t);
   }, [d.id, active, setDeployment]);
 
@@ -94,9 +95,10 @@ export function PublishProgress({ deployment, onRepublish, onDone }: { deploymen
 
   return (
     <div className="grid gap-4">
+      {pollError && <p role="status" className="text-warn">Couldn't refresh publishing status: {pollError}</p>}
       {published && !isSiteUnhealthy && (
-        <div className="flex items-center gap-3 rounded-card border border-kelp bg-kelpsoft p-4" role="status">
-          <span className="pop grid h-10 w-10 shrink-0 place-items-center rounded-full bg-kelp text-kelpink">
+        <div className="flex items-center gap-3 rounded-card border border-ok bg-oksoft p-4" role="status">
+          <span className="pop grid h-10 w-10 shrink-0 place-items-center rounded-full bg-ok text-white">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path className="check-draw" d="M5 13l4 4L19 7" /></svg></span>
           <div className="min-w-0"><p className="font-display text-lg font-semibold">Your website is on the internet</p>
             <p className="selectable break-all text-ink2">https://{host}</p></div>

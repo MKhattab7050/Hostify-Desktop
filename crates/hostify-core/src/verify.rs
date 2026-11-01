@@ -1109,3 +1109,25 @@ mod live_read_only {
         assert_ne!(evidence.marker_status, 0);
     }
 }
+
+pub async fn health_probe(url: &str) -> serde_json::Value {
+    let checked = chrono::Utc::now().to_rfc3339();
+    let start = std::time::Instant::now();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .build();
+    match client {
+        Ok(client) => match client.get(url).send().await {
+            Ok(response) => {
+                serde_json::json!({"ok":response.status().is_success(),"status":response.status().as_u16(),"latencyMs":start.elapsed().as_millis() as u64,"detail":format!("HTTP {}", response.status().as_u16()),"checkedAt":checked})
+            }
+            Err(_) => {
+                serde_json::json!({"ok":false,"latencyMs":start.elapsed().as_millis() as u64,"detail":"Request failed or timed out", "checkedAt":checked})
+            }
+        },
+        Err(_) => {
+            serde_json::json!({"ok":false,"detail":"Could not create HTTP client","checkedAt":checked})
+        }
+    }
+}

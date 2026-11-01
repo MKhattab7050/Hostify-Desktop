@@ -23,6 +23,15 @@ macro_rules! forward {
         }
     )*};
 }
+#[tauri::command]
+async fn ai_invoke(client: Client<'_>, method: String, params: Value) -> Result<Value, Value> {
+    if !method.starts_with("ai_") {
+        return Err(json!({"code":"invalid_input", "message":"Only AI methods are allowed"}));
+    }
+    client.call(&method, params).await.map_err(|e| {
+        serde_json::from_str(&e).unwrap_or_else(|_| json!({"code":"internal", "message":e}))
+    })
+}
 forward! {
     mysql_setup(version: String => "version"); mysql_status(); mysql_start(); mysql_stop(); mysql_restart();
     list_databases();
@@ -45,6 +54,8 @@ forward! {
     github_configure_source(site_id: String => "siteId", repository: String => "repository", branch: String => "branch", enabled: bool => "enabled");
     github_pending_pushes(site_id: String => "siteId");
     github_reject_push(site_id: String => "siteId", delivery_id: String => "deliveryId");
+    site_health(site_id: String => "siteId");
+    delete_site_snapshot(site_id: String => "siteId", snapshot_id: String => "snapshotId");
     site_snapshot_schedule(site_id: String => "siteId");
     set_site_snapshot_schedule(site_id: String => "siteId", enabled: bool => "enabled", every_hours: u32 => "everyHours");
     create_site_snapshot(site_id: String => "siteId");
@@ -199,6 +210,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            ai_invoke,
             mysql_setup,
             mysql_status,
             mysql_start,
@@ -234,6 +246,8 @@ pub fn run() {
             github_configure_source,
             github_pending_pushes,
             github_reject_push,
+            site_health,
+            delete_site_snapshot,
             site_snapshot_schedule,
             set_site_snapshot_schedule,
             create_site_snapshot,

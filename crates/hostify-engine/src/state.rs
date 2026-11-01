@@ -359,6 +359,7 @@ struct DeploymentTask {
     task: tokio::task::JoinHandle<()>,
 }
 pub struct Engine {
+    ai_service: std::sync::OnceLock<Arc<crate::ai::AiService>>,
     pub(crate) builds: Mutex<HashMap<String, crate::build::BuildTask>>,
     stats: Arc<Mutex<Stats>>,
     pub public_probe: Option<Arc<dyn hostify_core::verify::PublicProbe>>,
@@ -376,6 +377,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(store: Arc<Store>, runtime: Arc<dyn SiteRuntime>, service: bool) -> Arc<Self> {
         Arc::new(Self {
+            ai_service: std::sync::OnceLock::new(),
             stats: Arc::new(Mutex::new(Stats::new())),
             public_probe: None,
             verifiers: Mutex::new(HashMap::new()),
@@ -397,6 +399,7 @@ impl Engine {
         service: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
+            ai_service: std::sync::OnceLock::new(),
             stats: Arc::new(Mutex::new(Stats::new())),
             public_probe: None,
             verifiers: Mutex::new(HashMap::new()),
@@ -411,6 +414,11 @@ impl Engine {
             operations: tokio::sync::Mutex::new(()),
             publishing: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+    fn ai(&self) -> Arc<crate::ai::AiService> {
+        self.ai_service
+            .get_or_init(|| Arc::new(crate::ai::AiService::new(self.store.clone())))
+            .clone()
     }
     pub async fn shutdown(&self) {
         crate::build::shutdown(self).await;
@@ -469,7 +477,12 @@ impl Engine {
     }
     pub async fn engine_status(&self) -> Value {
         let [caddy, cloudflared] = self.store.detection.statuses(false).await;
-        let mut status = json!({"running":true,"version":env!("CARGO_PKG_VERSION"),"mode":if self.service{"service"}else{"user"},
+        let version =
+            serde_json::from_str::<Value>(include_str!("../../../src-tauri/tauri.conf.json"))
+                .ok()
+                .and_then(|v| v["version"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let mut status = json!({"running":true,"version":version,"mode":if self.service{"service"}else{"user"},
    "componentsReady":caddy.ready&&cloudflared.ready,"localHostingReady":caddy.ready,
    "caddy":caddy,"cloudflared":cloudflared,"dataDir":self.store.root,"binDir":self.store.root.join("bin")});
         if let Some(version) = caddy.version {
@@ -753,6 +766,7 @@ impl Engine {
         }
         let s = &self.store;
         match method {
+            m if m.starts_with("ai_") => self.ai().dispatch(m, p).await,
             "list_app_templates" => Ok(json!(hostify_core::catalog::list())),
             "create_site_from_template" => {
                 let template_id = arg(&p, "templateId")?;
@@ -933,6 +947,46 @@ impl Engine {
                     )?;
                 }
                 Ok(json!({"rejected":rejected}))
+            }
+            "site_health" => {
+                let site = s.site(arg(&p, "siteId")?)?;
+                let path = if matches!(site.kind.as_str(), "node" | "php") {
+                    s.app_config(&site.id)?.health_path
+                } else {
+                    "/".into()
+                };
+                let local_url = format!("{}{}", site.local_url, path);
+                let public_url = if site.publish_state.as_deref() == Some("published") {
+                    site.publish_hostname
+                        .as_ref()
+                        .map(|host| format!("https://{host}"))
+                        .or_else(|| site.public_url.clone())
+                } else {
+                    None
+                };
+                let (local, public) = tokio::join!(
+                    local_site_health(&site.status, hostify_core::verify::health_probe(&local_url)),
+                    async {
+                        match public_url {
+                            Some(url) => {
+                                let mut v = hostify_core::verify::health_probe(&url).await;
+                                v["hostname"] = json!(url.trim_start_matches("https://"));
+                                v["fromThisPc"] = json!(true);
+                                v
+                            }
+                            None => json!({"ok":null,"detail":"Not published", "fromThisPc":true}),
+                        }
+                    }
+                );
+                Ok(shape_site_health(
+                    &site,
+                    local,
+                    public,
+                    &Utc::now().to_rfc3339(),
+                ))
+            }
+            "delete_site_snapshot" => {
+                crate::time_machine::delete(self, arg(&p, "siteId")?, arg(&p, "snapshotId")?).await
             }
             "site_snapshot_schedule" => Ok(json!(crate::time_machine::schedule(
                 self,
@@ -1278,11 +1332,15 @@ impl Engine {
             "get_site" => Ok(json!(s.site(arg(&p, "id")?)?)),
             "preview_url" => Ok(json!(s.site(arg(&p, "id")?)?.local_url)),
             "validate_source" => {
-                let path = arg(&p, "path")?;
-                let kind = kind(&p)?;
+                let path = PathBuf::from(arg(&p, "path")?);
+                let kind = kind(&p)?.to_owned();
                 let temp = s.root.join("run").join(uuid::Uuid::new_v4().to_string());
-                let report = hostify_core::import::import(Path::new(path), kind, &temp);
-                let _ = std::fs::remove_dir_all(temp);
+                let report = tokio::task::spawn_blocking(move || {
+                    let report = hostify_core::import::import(&path, &kind, &temp);
+                    let _ = std::fs::remove_dir_all(temp);
+                    report
+                })
+                .await?;
                 match report {
                     Ok(r) => Ok(json!(r)),
                     Err(e) => Ok(
@@ -1344,8 +1402,17 @@ impl Engine {
                         config.trusted_release = None;
                     }
                     let site_dir = s.root.join("sites").join(&id);
-                    let (report, release) =
-                        hostify_core::import::import_release(Path::new(source), kind, &site_dir)?;
+                    let source_path = PathBuf::from(source);
+                    let import_kind = kind.to_owned();
+                    let import_dir = site_dir.clone();
+                    let (report, release) = tokio::task::spawn_blocking(move || {
+                        hostify_core::import::import_release(
+                            &source_path,
+                            &import_kind,
+                            &import_dir,
+                        )
+                    })
+                    .await??;
                     let release_path = site_dir.join("app").join(&release);
                     let validation =
                         config
@@ -1449,11 +1516,13 @@ impl Engine {
                     s.activity("info",Some(&id),"Application release imported; acknowledge trust and build before starting.")?;
                     return Ok(json!(s.site(&id)?));
                 }
-                let report = hostify_core::import::import(
-                    Path::new(source),
-                    kind,
-                    &s.root.join("sites").join(&id),
-                )?;
+                let source_path = PathBuf::from(source);
+                let import_kind = kind.to_owned();
+                let dest = s.root.join("sites").join(&id);
+                let report = tokio::task::spawn_blocking(move || {
+                    hostify_core::import::import(&source_path, &import_kind, &dest)
+                })
+                .await??;
                 let now = Utc::now().to_rfc3339();
                 if method == "add_site" {
                     let name = arg(&p, "name")?;
@@ -2464,6 +2533,69 @@ mod cleanup_safety_tests {
             );
             assert!(store.site("s").is_ok());
         }
+    }
+}
+
+async fn local_site_health(state: &str, probe: impl std::future::Future<Output = Value>) -> Value {
+    if state != "running" {
+        json!({"ok":null,"detail":"The website isn't running."})
+    } else {
+        probe.await
+    }
+}
+
+fn shape_site_health(site: &Site, local: Value, public: Value, checked_at: &str) -> Value {
+    let mut process = json!({"state":site.status});
+    if let Some(detail) = &site.status_detail {
+        process["detail"] = json!(detail);
+    }
+    json!({"siteId":site.id,"checkedAt":checked_at,"process":process,"local":local,"public":public})
+}
+
+#[cfg(test)]
+mod health_shape_tests {
+    use super::*;
+    #[tokio::test]
+    async fn stopped_site_skips_local_probe_but_keeps_public_evidence() {
+        let site: Site = serde_json::from_value(json!({"id":"site-1","kind":"static","runtimeVersion":null,"name":"Site","sourcePath":"test","localPort":9000,"localUrl":"http://127.0.0.1:9000","status":"stopped","autoStart":false,"fileCount":0,"sizeBytes":0,"createdAt":"now","updatedAt":"now"})).unwrap();
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let local = local_site_health(&site.status, async {
+            called.store(true, std::sync::atomic::Ordering::SeqCst);
+            json!({"ok":false,"detail":"unexpected"})
+        })
+        .await;
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        let public = json!({"ok":false,"status":503,"hostname":"example.test","fromThisPc":true,"detail":"HTTP 503"});
+        let result = shape_site_health(&site, local, public.clone(), "now");
+        assert_eq!(
+            result["local"],
+            json!({"ok":null,"detail":"The website isn't running."})
+        );
+        assert_eq!(result["public"], public);
+        let running =
+            local_site_health("running", async { json!({"ok":true,"detail":"HTTP 200"}) }).await;
+        assert_eq!(running["ok"], true);
+    }
+    #[test]
+    fn health_shape_preserves_probe_evidence_and_unpublished_null() {
+        let site: Site = serde_json::from_value(json!({"id":"site-1","kind":"static","runtimeVersion":null,"name":"Site","sourcePath":"test","localPort":9000,"localUrl":"http://127.0.0.1:9000","status":"error","statusDetail":"stopped unexpectedly","autoStart":false,"fileCount":0,"sizeBytes":0,"createdAt":"now","updatedAt":"now"})).unwrap();
+        let local =
+            json!({"ok":false,"status":503,"latencyMs":7,"detail":"HTTP 503","checkedAt":"now"});
+        let public = json!({"ok":null,"detail":"Not published","fromThisPc":true});
+        assert_eq!(
+            shape_site_health(&site, local.clone(), public.clone(), "now"),
+            json!({"siteId":"site-1","checkedAt":"now","process":{"state":"error","detail":"stopped unexpectedly"},"local":local,"public":public})
+        );
+        let mut running = site;
+        running.status_detail = None;
+        let result = shape_site_health(
+            &running,
+            json!({"ok":true,"detail":"HTTP 200"}),
+            json!({"ok":true,"hostname":"example.test","fromThisPc":true,"status":200,"detail":"HTTP 200"}),
+            "later",
+        );
+        assert!(result["process"].get("detail").is_none());
+        assert_eq!(result["public"]["hostname"], "example.test");
     }
 }
 

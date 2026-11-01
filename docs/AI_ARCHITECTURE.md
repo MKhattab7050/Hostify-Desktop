@@ -1,0 +1,53 @@
+﻿# Hostify AI architecture and verification baseline
+
+This document describes the intended boundaries and the current partial implementation, not a claim that Milestone 1 is complete. Ollama is not installed on this PC; no real model has been run. The binding IPC proposal is in [AI_COORDINATION.md](AI_COORDINATION.md).
+
+## Module map
+
+- Runtime adapter (partial): `hostify-ai` owns an abstract runtime and loopback-only Ollama HTTP implementation. It must never manage the lifetime or configuration of an external Ollama. Official API: https://github.com/ollama/ollama/blob/main/docs/api.md. `/api/tags` lists installed models, `/api/ps` loaded models, `/api/pull` and `/api/chat` stream NDJSON, `/api/show` returns model information; an empty chat with `keep_alive: 0` unloads. Ignore `message.thinking` and filter `<think>` blocks across chunk boundaries before any persistence or event.
+- Orchestration (partial): bounded scheduler, timeouts, cancellation, durable operation states and per-user conversation access inside `hostify-ai`. AI jobs must be spawned independently of pipe handling and site supervision.
+- Knowledge (later): ingestion, indexing and retrieval under `ai/knowledge`, with user ownership and citations; no model retraining.
+- Policy/auth (later): user-scoped authorization and nonrecoverable API-key verifiers. Secret material belongs in the existing credential store or vault, not SQLite plaintext.
+- Gateway (later): a distinct listener and routes, never the engine pipe, website routes or Ollama management API. `hostify-control` account HTTP code is local-development-only and explicitly lacks production TLS, MFA and rate limiting; it is a reference, not an Internet-ready gateway.
+- UI: job B owns `src/ai` and workspace integration. IPC and event payloads are the boundary; there is no Tauri dependency in the AI crate.
+
+## Storage and lifetime
+
+`HostifyPaths` resolves the data root (`--data-dir`, environment, then LocalAppData); existing hosting state is `hostify.db`. The new isolated `ai/ai.db` uses its own `user_version` migration, with settings, conversation, message and operation tables. On opening, streaming messages become interrupted without dropping partial content, and queued/running operations are interrupted. User-scoped conversation and operation APIs are implemented; chat orchestration is partial. Future knowledge and exports belong under `ai/knowledge` and `ai/exports`. `hostify-core::secrets` wraps Windows Credential Manager; `vault` is user-scoped DPAPI. Neither is currently wired to AI.
+
+## States and transport
+
+The intended operation transitions are `queued -> running -> done|failed|cancelled`; restart marks unfinished work interrupted. Message transitions are streaming to complete, stopped, failed, or interrupted, retaining safe partial text. Cancellation and timeouts must release scheduler capacity. The existing engine pipe is a bounded local named-pipe transport, detaches dispatched work on client disconnect, and streams `Store.events` to subscribers. The supervisor independently owns site processes and must not depend on AI. Chat, pull and benchmark work is spawned and emits events.
+
+## Reuse map
+
+| Existing module | Reuse or boundary |
+|---|---|
+| `hostify-core::paths` | Data root resolution; keep AI database separate. |
+| `hostify-core::{secrets,vault}` | Future credentials and signing secrets. |
+| `hostify-engine::{pipe,state}` | Existing dispatch and event envelope; add spawned AI work. |
+| `hostify-engine::supervisor` | Isolation boundary; never call it from AI. |
+| `hostify-control::accounts_http`, `hostify-core::network_auth` | Reference for later identity work; not a production gateway. |
+| `src-tauri/src/{lib,engine}` | Future command forwarding, timeout and event allowlist. |
+
+## Feature and verification matrix
+
+Status columns mean independently demonstrated, not merely designed. Test-double verification refers to the local fake Ollama server; its coverage is partial. Real-model verification is blocked by the absence of Ollama and models; installing or downloading them is not authorized.
+
+| Feature group | Milestone | Implemented | Verified (automated, test double) | Verified (real model) | Externally blocked |
+|---|---:|---|---|---|---|
+| Architecture and boundary inventory | 0 | Partial | No | N/A | No |
+| Runtime discovery and connection | 1 | Partial adapter | Partial: missing model, closed loopback port, and slow response | No | Real runtime unavailable |
+| Hardware readiness | 1 | Windows memory, disk and registry GPU/VRAM | Registry memory parser unit test | N/A | No |
+| Catalog and compatibility | 1 | Five Qwen tags and estimator | Estimator unit test | No | Real runtime unavailable |
+| Model management and benchmark | 1 | Delete, load, unload, pull and benchmark wired | Fake pull and benchmark metrics; pipe rejects mismatched delete confirmation | No | Real runtime unavailable |
+| Chat and conversation storage | 1 | Partial repository and streaming service | Partial: isolation, recovery, reasoning filter, stop and timeout | No | Real runtime unavailable |
+| Scheduler, cancellation and limits | 1 | Partial | Queue saturation, input limits, chat stop and timeout | No | Real runtime unavailable |
+| Settings, privacy and operational logs | 1 | Settings and partial redaction | Unit tests | N/A | No |
+| Assistants and instructions | 2 | Partial: standalone config, prompt and marker helpers; no storage or IPC | Unit tests for helpers only | No | Real runtime unavailable |
+| Knowledge and retrieval | 3 | No | No | No | Real runtime unavailable |
+| API gateway and keys | 4 | No | No | No | Real runtime unavailable |
+| Remote access, administration and hardening | 5-6 | No | No | No | Real runtime unavailable |
+
+The local fake_ollama test double covers model missing, pull progress and cancellation, chat reasoning filtering, stop, and timeout. Closed-loopback connection failures and connect timeouts map to runtime_offline; slow responses after connecting map to timeout. Registry VRAM can be unavailable or truncated for the DWORD fallback. Running-site coexistence with fake runtime failures is tested. Recent complete history is trimmed conservatively to the context estimate. Chat and operation events are wired; real inference remains unverified.
+

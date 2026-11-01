@@ -100,10 +100,4 @@ export function diagnosticsText(d: Deployment, tunnel?: TunnelHealth): string {
 
 export const siteById = (sites: Site[], id?: string) => sites.find((s) => s.id === id);
 
-/** Never lets anything shaped like a credential reach the clipboard. */
-export function redact(text: string): string {
-  return text
-    .replace(/eyJ[\w-]{10,}(\.[\w-]+)*/g, "[redacted]")
-    .replace(/(token|authorization|bearer|secret|password|api[_-]?key)(["'\s:=]+)[^\s"',;]+/gi, "$1$2[redacted]")
-    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, "[redacted]");
-}
+export { redact } from "./redact";

@@ -1,0 +1,80 @@
+import { isTauri, listen } from '../lib/api';
+import { mock, mockListen } from './mock';
+import type { AiStatus, AiHardware, CatalogEntry, AiModels, AiSettings, Conversation, ConversationSummary, AiOpEvent, AiChatEvent } from './types';
+export { errorText, chatError } from './errors';
+/** Low-level bridge used for commands and by the preview implementation. */
+export async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+    if (!isTauri)
+        return mock<T>(cmd, args);
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke<T>('ai_invoke', { method: cmd, params: args ?? {} });
+}
+export function subscribe<T>(event: string, cb: (data: T) => void): Promise<() => void> {
+    return isTauri ? listen(event, cb) : Promise.resolve(mockListen(event, cb));
+}
+export const aiStatus = () => call<AiStatus>('ai_status');
+export const aiHardware = () => call<AiHardware>('ai_hardware');
+export const aiCatalog = () => call<CatalogEntry[]>('ai_catalog');
+export const aiModels = () => call<AiModels>('ai_models');
+export const aiModelPull = (name: string) => call<{
+    opId: string;
+}>('ai_model_pull', { name });
+export const aiModelDelete = (name: string, confirmName: string) => call<{
+    deleted: true;
+}>('ai_model_delete', { name, confirmName });
+export const aiModelLoad = (name: string) => call<{
+    ok: true;
+}>('ai_model_load', { name });
+export const aiModelUnload = (name: string) => call<{
+    ok: true;
+}>('ai_model_unload', { name });
+export const aiOpCancel = (opId: string) => call<{
+    cancelled: boolean;
+}>('ai_op_cancel', { opId });
+export const aiBenchmark = (model: string) => call<{
+    opId: string;
+}>('ai_benchmark', { model });
+export const aiSettingsGet = () => call<AiSettings>('ai_settings_get');
+export const aiSettingsSet = (settings: AiSettings) => call<AiSettings>('ai_settings_set', { ...settings });
+export const aiConversations = (query?: string) => call<ConversationSummary[]>('ai_conversations', { query });
+export const aiConversation = (id: string) => call<Conversation>('ai_conversation', { id });
+export const aiConversationCreate = (title?: string, model?: string) => call<Conversation>('ai_conversation_create', { title, model });
+export const aiConversationRename = (id: string, title: string) => call<{
+    ok: true;
+}>('ai_conversation_rename', { id, title });
+export const aiConversationDelete = (id: string) => call<{
+    ok: true;
+}>('ai_conversation_delete', { id });
+export const aiConversationExport = (id: string, format: 'md' | 'json') => call<{
+    content: string;
+    filename: string;
+}>('ai_conversation_export', { id, format });
+export const aiChatSend = (args: {
+    conversationId: string;
+    content: string;
+    model?: string;
+    regenerateMessageId?: string;
+}) => call<{
+    opId: string;
+    userMessageId: string;
+    assistantMessageId: string;
+}>('ai_chat_send', args);
+export const aiChatStop = (opId: string) => call<{
+    stopped: boolean;
+}>('ai_chat_stop', { opId });
+export const onAiOp = (cb: (event: AiOpEvent) => void) => subscribe('ai_op', cb);
+export const onAiChat = (cb: (event: AiChatEvent) => void) => subscribe('ai_chat', cb);
+
+export const aiAssistants = () => call<import('./types').Assistant[]>('ai_assistants');
+export const aiAssistant = (id: string) => call<import('./types').Assistant>('ai_assistant', { id });
+export const aiAssistantCreate = (name: string, description?: string, template?: string) => call<import('./types').Assistant>('ai_assistant_create', { name, description, template });
+export const aiAssistantUpdateDraft = (id: string, draft: import('./types').AssistantConfig, name?: string, description?: string) => call<import('./types').Assistant>('ai_assistant_update_draft', { id, draft, name, description });
+export const aiAssistantPublish = (id: string, note?: string) => call<import('./types').Assistant>('ai_assistant_publish', { id, note });
+export const aiAssistantVersion = (id: string, version: number) => call<import('./types').AssistantConfig>('ai_assistant_version', { id, version });
+export const aiAssistantRestore = (id: string, version: number) => call<import('./types').Assistant>('ai_assistant_restore', { id, version });
+export const aiAssistantDelete = (id: string, confirmName: string) => call<{ ok: boolean }>('ai_assistant_delete', { id, confirmName });
+export const aiAssistantTest = (id: string, target: 'draft' | number, messages: { role: string; content: string }[]) => call<{ opId: string }>('ai_assistant_test', { id, target, messages });
+export const aiEvalCases = (assistantId: string) => call<import('./types').EvalCase[]>('ai_eval_cases', { assistantId });
+export const aiEvalCaseUpsert = (assistantId: string, testCase: Partial<import('./types').EvalCase>) => call<import('./types').EvalCase>('ai_eval_case_upsert', { assistantId, case: testCase });
+export const aiEvalCaseDelete = (assistantId: string, id: string) => call<{ ok: boolean }>('ai_eval_case_delete', { assistantId, id });
+export const aiEvalRun = (assistantId: string, target: 'draft' | number) => call<{ opId: string }>('ai_eval_run', { assistantId, target });

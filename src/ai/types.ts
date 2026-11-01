@@ -1,0 +1,203 @@
+/** Codes returned by the AI engine. */
+export type AiErrorCode = 'runtime_offline' | 'model_missing' | 'insufficient_memory' | 'queue_full' | 'context_overflow' | 'input_too_large' | 'timeout' | 'cancelled' | 'interrupted' | 'invalid_input' | 'not_found' | 'disabled' | 'internal';
+export interface AiError {
+    code: AiErrorCode;
+    message: string;
+}
+/** Runtime connectivity and scheduler state at checkedAt. */
+export interface AiStatus {
+    enabled: boolean;
+    runtime: {
+        kind: 'ollama';
+        ownership: 'external' | 'managed' | 'none';
+        reachable: boolean;
+        version?: string;
+        baseUrl: string;
+        error?: string;
+    };
+    queue: {
+        running: number;
+        waiting: number;
+        maxConcurrent: number;
+        queueMax: number;
+    };
+    checkedAt: string;
+}
+/** Locally detected hardware; null means the value is unknown. */
+export interface AiHardware {
+    os: string;
+    arch: string;
+    cpuName?: string;
+    cpuCores?: number;
+    ramTotalBytes: number | null;
+    ramAvailableBytes: number | null;
+    gpus: {
+        name: string;
+        vramBytes: number | null;
+        source: string;
+    }[];
+    diskFreeBytes: number | null;
+    diskPath: string;
+    checkedAt: string;
+    notes: string[];
+}
+/** A catalog entry with compatibility estimated on this computer. */
+export interface CatalogEntry {
+    id: string;
+    name: string;
+    purpose: string;
+    paramsB?: number;
+    quantization?: string;
+    downloadBytes?: number;
+    contextMax?: number;
+    languages?: string[];
+    sourceUrl: string;
+    license: {
+        name: string;
+        url: string;
+        commercialNote: string;
+    };
+    estRamBytes?: number;
+    compatibility: {
+        verdict: 'fits' | 'tight' | 'unlikely' | 'unknown';
+        reasons: string[];
+    };
+    installed: boolean;
+}
+/** Models installed and loaded by the runtime. */
+export interface AiModels {
+    installed: {
+        name: string;
+        sizeBytes?: number;
+        modifiedAt: string;
+        family?: string;
+        paramsB?: number;
+        quantization?: string;
+        contextMax?: number;
+    }[];
+    loaded: {
+        name: string;
+        sizeBytes?: number;
+        vramBytes?: number;
+        expiresAt?: string;
+    }[];
+    defaultModel?: string;
+}
+/** AI-only runtime, queue, retention, and privacy settings. */
+export interface AiSettings {
+    enabled: boolean;
+    baseUrl: string;
+    defaultModel?: string;
+    maxConcurrent: number;
+    queueMax: number;
+    maxInputChars: number;
+    maxOutputTokens: number;
+    numCtx: number;
+    requestTimeoutSec: number;
+    keepAlive: string;
+    hostingPriority: boolean;
+    contentLogging: boolean;
+    conversationRetentionDays: number | null;
+    logRetentionDays: number;
+}
+/** Runtime-reported token counts, when available. */
+export interface AiUsage {
+    promptEvalCount?: number;
+    evalCount?: number;
+}
+/** A persisted message and its completion state. */
+export interface Message {
+    id: string;
+    role: 'user' | 'assistant';
+    content: string;
+    createdAt: string;
+    status: 'complete' | 'stopped' | 'failed' | 'interrupted';
+    usage?: AiUsage;
+}
+/** Conversation metadata returned by the list endpoint. */
+export interface ConversationSummary {
+    id: string;
+    title: string;
+    model?: string;
+    assistantId?: string;
+    updatedAt: string;
+    messageCount: number;
+}
+/** Conversation detail returned with its messages. */
+export interface Conversation {
+    id: string;
+    title: string;
+    model?: string;
+    assistantId?: string;
+    messages: Message[];
+}
+/** Progress and terminal state of a model operation. */
+export interface AiOpEvent {
+    opId: string;
+    kind: 'pull' | 'benchmark' | 'load';
+    model: string;
+    state: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+    completedBytes?: number;
+    totalBytes?: number;
+    status?: string;
+    error?: AiError;
+}
+/** Incremental assistant output and its terminal state. */
+export interface AiChatEvent {
+    opId: string;
+    conversationId: string;
+    messageId: string;
+    delta?: string;
+    done?: boolean;
+    status?: Message['status'];
+    error?: AiError;
+    usage?: AiUsage;
+}
+// Short names retained for existing callers.
+export type Settings = AiSettings;
+export type Status = AiStatus;
+export type Hardware = AiHardware;
+export type CatalogModel = CatalogEntry;
+export type Models = AiModels;
+export type Op = AiOpEvent;
+export type ChatEvent = AiChatEvent;
+
+export interface AssistantConfig {
+  model: string;
+  instructions: string;
+  language: string;
+  tone: 'concise' | 'friendly' | 'formal';
+  scope: string;
+  fallback: { message: string };
+  handoff: { enabled: boolean; when: string[]; message: string };
+  params: { temperature: number; topP: number; maxOutputTokens: number; numCtx: number };
+  knowledgeSourceIds: string[];
+}
+export interface Assistant {
+  id: string;
+  userId: string;
+  name: string;
+  description: string;
+  template?: string | null;
+  draft: AssistantConfig;
+  draftUpdatedAt: string;
+  publishedVersion: number | null;
+  versions: { version: number; createdAt: string; note?: string }[];
+  draftHasChanges?: boolean;
+}
+export interface AssistantResult {
+  kind: 'answer' | 'fallback' | 'handoff';
+  reason?: string;
+  handoff?: { reason: string; summary: string };
+}
+export interface EvalCase {
+  id: string;
+  input: string;
+  expect: { kind: AssistantResult['kind']; mustInclude?: string[]; mustNotInclude?: string[] };
+}
+export interface EvalResult {
+  caseId: string;
+  passed: boolean;
+  checks: { name: string; passed: boolean; detail: string }[];
+  output: string;
+}

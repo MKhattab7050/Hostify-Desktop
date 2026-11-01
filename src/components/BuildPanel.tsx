@@ -22,7 +22,7 @@ function Steps({ status, kind, config }: { status?: BuildStatus | null; kind?: s
         const state = i < current ? "done" : i > current ? "pending" : status?.state ?? "pending";
         return (
           <li key={s} className="flex items-center gap-2">
-            {state === "done" ? <Check size={15} className="text-kelp" aria-label="Done" /> : state === "running" ? <Loader2 size={15} className="spin text-lantern" aria-label="Running" />
+            {state === "done" ? <Check size={15} className="text-ok" aria-label="Done" /> : state === "running" ? <Loader2 size={15} className="spin text-lantern" aria-label="Running" />
               : state === "failed" || state === "cancelled" ? <X size={15} className="text-buoy" aria-label={state === "failed" ? "Failed" : "Cancelled"} /> : <Circle size={15} className="text-ink3" aria-label="Not started" />}
             <span className={cx(state === "pending" && "text-ink3")}>{LABEL[s]}</span>
           </li>);
@@ -47,24 +47,25 @@ export function TrustNotice({ site, lifecycle, ack, onAck }: { site: Pick<Site, 
 export function BuildPanel({ site, lifecycle, onBuilt, compact }: { site: Site; lifecycle?: Record<string, string>; onBuilt?: () => void; compact?: boolean }) {
   const toast = useStore((s) => s.toast);
   const [status, setStatus] = useState<BuildStatus | null>(); const [config, setConfig] = useState<AppConfig>(); const [log, setLog] = useState<string[]>([]);
+  const [refreshError, setRefreshError] = useState<string>();
   const [ack, setAck] = useState(false); const [starting, setStarting] = useState(false);
   const running = status?.state === "running";
   const sync = useCallback(async () => {
     const [s, c] = await Promise.all([api.getBuildStatus(site.id), api.getAppConfig(site.id)]);
-    setStatus(s); setConfig(c);
+    setStatus(s); setConfig(c); setRefreshError(undefined);
     return { s, c };
   }, [site.id]);
 
   useEffect(() => { sync().catch((e) => toast("error", (e as Error).message)); }, [sync, toast]);
   useEffect(() => {
     let off: (() => void) | undefined; let dead = false;
-    listen<BuildStatus>("app-build", (s) => { if (s.siteId === site.id) { setStatus(s); void sync(); } }).then((u) => (dead ? u() : (off = u)));
+    listen<BuildStatus>("app-build", (s) => { if (s.siteId === site.id) { setStatus(s); void sync().catch((e) => setRefreshError((e as Error).message)); } }).then((u) => (dead ? u() : (off = u)));
     return () => { dead = true; off?.(); };
   }, [site.id, sync]);
   // The log and status follow on a short interval only while something is running.
   useEffect(() => {
     if (!running) return;
-    const load = () => { api.appLogs(site.id, "build", 200).then(setLog).catch(() => {}); void sync(); };
+    const load = () => { api.appLogs(site.id, "build", 200).then(setLog).catch((e) => setRefreshError((e as Error).message)); void sync().catch((e) => setRefreshError((e as Error).message)); };
     load(); const t = setInterval(load, 1500);
     return () => clearInterval(t);
   }, [running, site.id, sync]);
@@ -83,17 +84,18 @@ export function BuildPanel({ site, lifecycle, onBuilt, compact }: { site: Site; 
   const needsBuild = !running && (pendingWork || !built);
   return (
     <div className="grid gap-3">
+      {refreshError && <p role="status" className="text-warn">Couldn't refresh build information: {refreshError}</p>}
       {!compact && config?.pendingRelease && config.activeRelease && <p className="text-[13px] text-ink2">A new version is waiting. The current version keeps serving until the new one is built and passes its check.</p>}
       {status && <Steps status={status} kind={site.kind} config={config} />}
       {failed && status && <div role="alert" className="rounded-card border border-buoy bg-buoysoft p-3.5">
         <p className="font-medium text-buoy">{status.state === "cancelled" ? "The build was cancelled" : "The build failed"}{status.exitCode !== null ? ` with exit code ${status.exitCode}` : ""}</p>
         <pre className="selectable mt-1.5 max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[12px] leading-5">{status.detail}</pre></div>}
-      {status?.state === "done" && built && <p role="status" className="flex items-center gap-2"><Check size={16} className="text-kelp" aria-hidden />{status.detail}</p>}
+      {status?.state === "done" && built && <p role="status" className="flex items-center gap-2"><Check size={16} className="text-ok" aria-hidden />{status.detail}</p>}
       {running && log.length > 0 && <pre aria-label="Build log" className="selectable max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-ctl bg-chalk p-3 font-mono text-[12px] leading-5 text-ink2">{log.join("\n")}</pre>}
       {needsBuild && config && <TrustNotice site={site} lifecycle={lifecycle} ack={ack} onAck={setAck} />}
       <div className="flex flex-wrap gap-2">
         {running && <Button onClick={cancel}>Cancel build</Button>}
-        {needsBuild && config && <Button variant="primary" busy={starting} disabled={!ack} onClick={build}>{site.kind === "php" ? "Trust and prepare" : failed ? "Trust and build again" : "Trust and build"}</Button>}
+        {needsBuild && config && <Button variant="primary" busy={starting} disabled={!ack} title={!ack ? "Confirm that you trust this project" : undefined} onClick={build}>{site.kind === "php" ? "Trust and prepare" : failed ? "Trust and build again" : "Trust and build"}</Button>}
       </div>
     </div>
   );

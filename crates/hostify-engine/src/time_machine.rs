@@ -65,6 +65,30 @@ pub async fn list(engine: &Arc<Engine>, id: &str) -> Result<Value> {
     ))
 }
 
+pub async fn delete(engine: &Arc<Engine>, id: &str, snapshot_id: &str) -> Result<Value> {
+    let _guard = engine.operations.lock().await;
+    engine.store.site(id)?;
+    let base = backup_root(&engine.store.root);
+    let id = id.to_owned();
+    let snapshot_id = snapshot_id.to_owned();
+    tokio::task::spawn_blocking(move || delete_record(&base, &id, &snapshot_id)).await??;
+    Ok(json!({"deleted":true}))
+}
+
+fn delete_record(base: &Path, id: &str, snapshot_id: &str) -> Result<()> {
+    let archive = snapshots::archive(base, id, snapshot_id)?;
+    if !snapshots::list(base, id)?
+        .iter()
+        .any(|r| r.id == snapshot_id)
+    {
+        bail!("Snapshot not found");
+    }
+    let record = snapshots::directory(base, id)?.join(format!("{snapshot_id}.json"));
+    std::fs::remove_file(archive)?;
+    std::fs::remove_file(record)?;
+    Ok(())
+}
+
 pub async fn verify(engine: &Arc<Engine>, id: &str, snapshot_id: &str) -> Result<Value> {
     engine.store.site(id)?;
     let base = backup_root(&engine.store.root);
@@ -235,6 +259,10 @@ pub struct Schedule {
     pub last_run_unix: Option<i64>,
     pub last_attempt_unix: Option<i64>,
     pub paused_for_capacity: bool,
+    pub retained: usize,
+    pub capacity: usize,
+    pub storage_bytes: u64,
+    pub last_error: Option<String>,
 }
 impl Default for Schedule {
     fn default() -> Self {
@@ -244,6 +272,10 @@ impl Default for Schedule {
             last_run_unix: None,
             last_attempt_unix: None,
             paused_for_capacity: false,
+            retained: 0,
+            capacity: 5,
+            storage_bytes: 0,
+            last_error: None,
         }
     }
 }
@@ -252,10 +284,15 @@ fn schedule_key(id: &str) -> String {
 }
 pub fn schedule(engine: &Engine, id: &str) -> Result<Schedule> {
     engine.store.site(id)?;
-    Ok(match engine.store.saved(&schedule_key(id))? {
+    let mut state: Schedule = match engine.store.saved(&schedule_key(id))? {
         Some(v) => serde_json::from_value(v)?,
         None => Schedule::default(),
-    })
+    };
+    let records = snapshots::list(&backup_root(&engine.store.root), id)?;
+    state.retained = records.len();
+    state.capacity = 5;
+    state.storage_bytes = records.iter().map(|r| r.archive_bytes).sum();
+    Ok(state)
 }
 pub fn configure_schedule(engine: &Engine, id: &str, enabled: bool, hours: u32) -> Result<Value> {
     engine.store.site(id)?;
@@ -316,6 +353,10 @@ pub fn spawn(engine: &Arc<Engine>) -> tokio::task::JoinHandle<()> {
                     }
                     continue;
                 }
+                if schedule.paused_for_capacity {
+                    schedule.paused_for_capacity = false;
+                    let _ = engine.store.save(&schedule_key(&site.id), &json!(schedule));
+                }
                 if !scheduled_due(
                     &schedule,
                     Utc::now().timestamp(),
@@ -336,9 +377,13 @@ pub fn spawn(engine: &Arc<Engine>) -> tokio::task::JoinHandle<()> {
                 match create(&engine, &site.id).await {
                     Ok(_) => {
                         schedule.last_run_unix = Some(Utc::now().timestamp());
+                        schedule.last_error = None;
                         let _ = engine.store.save(&schedule_key(&site.id), &json!(schedule));
                     }
                     Err(_) => {
+                        schedule.last_error =
+                            Some("Scheduled snapshot failed; check activity for details.".into());
+                        let _ = engine.store.save(&schedule_key(&site.id), &json!(schedule));
                         let _=engine.store.activity("warn",Some(&site.id),
                             "Time Machine: scheduled snapshot postponed due to local resource or deployment issue.");
                     }
@@ -351,6 +396,27 @@ pub fn spawn(engine: &Arc<Engine>) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delete_removes_only_the_selected_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("site");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("index.html"), "live").unwrap();
+        let base = dir.path().join("backups");
+        let id = uuid::Uuid::new_v4().to_string();
+        let first = snapshots::create(&source, &base, &id, "static", None).unwrap();
+        let second = snapshots::create(&source, &base, &id, "static", None).unwrap();
+        assert!(delete_record(&base, &id, "../invalid").is_err());
+        assert!(delete_record(&base, &id, &uuid::Uuid::new_v4().to_string()).is_err());
+        delete_record(&base, &id, &first.id).unwrap();
+        assert!(delete_record(&base, &id, &first.id).is_err());
+        assert_eq!(snapshots::list(&base, &id).unwrap().len(), 1);
+        assert!(snapshots::read(&base, &id, &second.id).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(source.join("index.html")).unwrap(),
+            "live"
+        );
+    }
     #[test]
     fn snapshot_exports_have_verified_digest_and_never_overwrite() {
         let dir = tempfile::tempdir().unwrap();

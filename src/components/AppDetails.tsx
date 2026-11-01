@@ -15,7 +15,7 @@ function Metric({ k, v }: { k: string; v?: string }) {
   return <div className="bg-panel p-3"><div className="text-[13px] text-ink3">{k}</div><div className="tnum selectable mt-0.5 font-medium">{v ?? "–"}</div></div>;
 }
 
-function Status({ site }: { site: Site }) {
+export function AppStatusPanel({ site }: { site: Site }) {
   const [s, setS] = useState<AppStatus>(); const [err, setErr] = useState<string>();
   useEffect(() => {
     let live = true;
@@ -43,7 +43,7 @@ function Status({ site }: { site: Site }) {
   );
 }
 
-function Logs({ site }: { site: Site }) {
+export function AppLogs({ site }: { site: Site }) {
   const [stream, setStream] = useState<LogStream>("app"); const [lines, setLines] = useState<string[]>(); const [err, setErr] = useState<string>();
   useEffect(() => {
     let live = true; setLines(undefined);
@@ -65,7 +65,7 @@ function Logs({ site }: { site: Site }) {
   );
 }
 
-function Settings({ site, onRebuild }: { site: Site; onRebuild: () => void }) {
+export function AppSettingsForm({ site, onRebuild }: { site: Site; onRebuild: () => void }) {
   const toast = useStore((s) => s.toast);
   const [config, setConfig] = useState<AppConfig>(); const [versions, setVersions] = useState<RuntimeStatus[]>(); const [version, setVersion] = useState(site.runtimeVersion ?? "");
   const [busy, setBusy] = useState(false); const [note, setNote] = useState<string>(); const [err, setErr] = useState<string>();
@@ -104,12 +104,12 @@ export function AppDetails({ site }: { site: Site }) {
       <Card className="grid gap-3 p-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2"><h3 className="text-[16px] font-semibold">{KIND_NAME[kind]} application</h3>
           <span className="text-[13px] text-ink2">{site.runtimeVersion ? `${KIND_NAME[kind]} ${site.runtimeVersion}` : "No runtime chosen"}</span></div>
-        <Status site={site} />
+        <AppStatusPanel site={site} />
         <BuildPanel key={buildKey} site={site} compact={false} />
       </Card>
-      <Card className="p-4"><Disclosure title="Logs" defaultOpen><div className="mt-2"><Logs site={site} /></div></Disclosure></Card>
+      <Card className="p-4"><Disclosure title="Logs" defaultOpen><div className="mt-2"><AppLogs site={site} /></div></Disclosure></Card>
       <Card className="p-4"><Disclosure title="Environment variables"><div className="mt-2"><EnvVars site={site} /></div></Disclosure></Card>
-      <Card className="p-4"><Disclosure title="Application settings"><div className="mt-2"><Settings site={site} onRebuild={() => setBuildKey((k) => k + 1)} /></div></Disclosure></Card>
+      <Card className="p-4"><Disclosure title="Application settings"><div className="mt-2"><AppSettingsForm site={site} onRebuild={() => setBuildKey((k) => k + 1)} /></div></Disclosure></Card>
     </>
   );
 }
