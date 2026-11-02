@@ -1,6 +1,6 @@
 # Hostify AI API implementation status
 
-Everything here is implemented in the engine and covered by automated tests against a local fake Ollama. Real inference has not been verified: Ollama is not installed on this PC.
+Everything here is implemented in the engine and covered by automated tests against a local fake Ollama. Most of it has also run against a real model through the engine (`crates/hostify-engine/tests/ai_live.rs`); handoff and fallback markers and the desktop UI have not.
 
 The Tauri `ai_invoke` command forwards `ai_*` calls to the engine. Pushed events reach the UI only if they are listed in `is_forwarded_event` in `src-tauri/src/engine.rs`; `ai_chat`, `ai_op` and `ai_eval` are listed.
 

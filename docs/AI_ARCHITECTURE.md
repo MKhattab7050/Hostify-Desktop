@@ -32,7 +32,7 @@ The intended operation transitions are `queued -> running -> done|failed|cancell
 
 ## Feature and verification matrix
 
-Status columns mean independently demonstrated, not merely designed. Test-double verification refers to the local fake Ollama server; its coverage is partial. Real-model verification has not been done because Ollama and a model are not installed on this PC.
+Status columns mean independently demonstrated, not merely designed. Test-double verification refers to the local fake Ollama server; its coverage is partial. On 2026-11-02 runtime status, benchmark, chat, regenerate, stop, and assistant publish, chat, test and evaluation were run through the engine against Ollama 0.40.13 with `qwen2.5:0.5b` (`crates/hostify-engine/tests/ai_live.rs`). The "No" entries below are older and do not reflect that run. Handoff and fallback markers and the desktop UI have not been verified with a real model.
 
 | Feature group | Milestone | Implemented | Verified (automated, test double) | Verified (real model) | Externally blocked |
 |---|---:|---|---|---|---|

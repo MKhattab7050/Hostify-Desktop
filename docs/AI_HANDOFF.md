@@ -40,9 +40,15 @@ Engine tests did not catch these because they bypass the Tauri shell or used moc
 
 ## Not verified
 
-**Nothing has run in the real desktop app or with a real model.** Everything above is tested through engine dispatch with a fake Ollama, and through the browser preview with mock data. The Tauri path from UI to engine and back has not been driven end to end, so treat the event forwarding fix as untested in the app itself. Report results as "verified with a real model" only after a real chat through Hostify, not curl.
+**The desktop UI has not been driven end to end.** The Tauri path from UI to engine and back is untested, so treat the event forwarding fix as untested in the app itself. A second desktop instance is not isolated: `pipe_name()` in `src-tauri/src/windows.rs` depends only on the Windows user, so it connects to whichever engine is running and uses that engine's data. Test the UI only after the user closes their app or installs the new build.
 
-The user approved installing Ollama and a small model on 2026-11-02. Steps: download `https://ollama.com/download/OllamaSetup.exe` (1,676,266,440 bytes), verify `Get-AuthenticodeSignature` is Valid and signed by Ollama, install, `ollama pull qwen2.5:0.5b` (~0.4 GB), then chat, test and evaluate an assistant through Hostify.
+**Verified with a real model, through the engine only** (Ollama 0.40.13, `qwen2.5:0.5b`, 2026-11-02): runtime status, benchmark (207 tokens/s reported), streaming chat in English and Arabic, usage counts, regenerate, stop with partial text kept, assistant publish, chat, test run without saving, and evaluation. Rerun with `cargo test -p hostify-engine --offline --test ai_live -- --ignored --nocapture --test-threads=1`.
+
+**Not verified with a real model:** a handoff or fallback marker. The model never emitted one, so that path is covered by the fake Ollama only.
+
+**Model quality finding:** `qwen2.5:0.5b` does not follow the customer support instructions. For "I want a refund" it answered with an invented price and delivery date, and reported kind `answer`. The evaluation correctly failed that case. Do not present this model as suitable for customer support. Evaluate a larger catalog model before relying on assistants.
+
+Ollama is installed at `D:\Ollama` with models in `D:\Ollama\models` (user environment variable `OLLAMA_MODELS`). Drive C: is nearly full, so keep large downloads and build output on D:. The installer was built with `CARGO_TARGET_DIR=D:\Hostify-Build\rc-target`, because the user's running app locks `target\release\hostify-engine.exe`.
 
 ## Next steps, in order
 
