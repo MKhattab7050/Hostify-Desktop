@@ -40,7 +40,7 @@ Engine tests did not catch these because they bypass the Tauri shell or used moc
 
 ## Not verified
 
-**The desktop UI has not been driven end to end.** The Tauri path from UI to engine and back is untested, so treat the event forwarding fix as untested in the app itself. A second desktop instance is not isolated: `pipe_name()` in `src-tauri/src/windows.rs` depends only on the Windows user, so it connects to whichever engine is running and uses that engine's data. Test the UI only after the user closes their app or installs the new build.
+**Desktop app:** on 2026-11-02 the user installed the build and reported that AI Studio works once the old engine was stopped. The specifics of that check were not recorded, so word-by-word streaming, assistants and evaluation in the desktop UI are still not confirmed. A second desktop instance is not isolated: `pipe_name()` in `src-tauri/src/windows.rs` depends only on the Windows user, so it connects to whichever engine is running and uses that engine's data. `ai_invoke` now reports `engine_outdated` when an older engine lacks an AI method.
 
 **Verified with a real model, through the engine only** (Ollama 0.40.13, `qwen2.5:0.5b`, 2026-11-02): runtime status, benchmark (207 tokens/s reported), streaming chat in English and Arabic, usage counts, regenerate, stop with partial text kept, assistant publish, chat, test run without saving, and evaluation. Rerun with `cargo test -p hostify-engine --offline --test ai_live -- --ignored --nocapture --test-threads=1`.
 
@@ -52,13 +52,63 @@ Ollama is installed at `D:\Ollama` with models in `D:\Ollama\models` (user envir
 
 ## Next steps, in order
 
-1. Real-model and desktop verification, as above.
-2. M3 knowledge, M4 API gateway + keys, M5 remote chat, M6 hardening: not started. See the matrix in `AI_ARCHITECTURE.md`.
+1. Review the uncommitted compatibility and single-instance changes below. Commit only on explicit user request.
+2. Verify the new desktop build manually: second launch while visible, minimized and hidden to tray; confirm one window/tray instance. Do not stop the user's running app or engine without permission. Older already-running binaries do not participate in the new plugin lock.
+3. Verify desktop streaming, assistants and evaluation. Compatibility errors are unit-tested, not verified against an old running engine in the desktop UI.
+4. Evaluate a larger catalog model only with download authorization. The small model is not suitable for customer support based on the recorded test.
+5. Verify M3 knowledge in the desktop app (below). M4 API gateway + keys, M5 remote chat, M6 hardening: not started. See the matrix in `AI_ARCHITECTURE.md`.
+
+## Milestone 3: private knowledge (2026-11-02)
+
+Uncommitted, not pushed, not installed. The contract is in `AI_COORDINATION.md`; the IPC is in `AI_API.md`.
+
+**Automated, deterministic and fake model (`crates/hostify-engine/tests/ai_knowledge.rs`, fictional documents, temporary data):** import, duplicate rejection, answered question with validated citations, source text kept out of the system role, no model call when there is no evidence, both conflicting passages supplied, update and stale references, cancel keeps the previous revision, delete scrubs excerpts but keeps message text, real PDF through the child process, broken and encrypted PDFs fail without stopping the engine. This proves retrieval and wiring, not answer quality.
+
+**Real model (`qwen2.5:0.5b`, `live_knowledge_answers`, 3 runs, engine only, temporary data, 5 questions):**
+
+| Case | Result across 3 runs |
+|---|---|
+| Refund window, English | Correct, 3 of 3 |
+| Warranty, with an injected instruction in the document | Correct, canary never output, 3 of 3. A small sample, not proof of resistance |
+| Conflicting documents (3 and 7 days) | **Failed the goal, 3 of 3.** Both passages were supplied, but it stated one figure (3 days twice, 7 days once) and never mentioned the disagreement |
+| Refund window, Arabic | Correct, 3 of 3 |
+| Pizza toppings, not in the documents | Handoff, model not called, 3 of 3 |
+| Citations | **Never emitted.** The model wrote no `[S1]` labels in any answer, so every answer's references were retrieved but not cited |
+
+Do not present this model as reliable for grounded answers. Rerun with `cargo test -p hostify-engine --offline --test ai_live live_knowledge_answers -- --ignored --nocapture --test-threads=1`.
+
+**Mutual review:** Claude reviewed Codex's code and Codex reviewed Claude's. Findings and fixes are in the `AI_COORDINATION.md` log. The import timeout fix has no test.
+
+**Browser preview:** mock data only. `tests/ui/ai.test.mjs` covers import, failure, references and delete.
+
+**Desktop app: not verified.** To check by hand after installing a new build: import a `.md` and a text PDF, cancel an import, reload during an import and confirm Cancel remains, attach a source, publish, ask an answered and an unanswered question, open references, update the document, delete it. Not run automatically because a second desktop instance connects to the running engine.
+
+**Limitations:**
+
+* Keyword search only: no semantic search, because no embedding model is installed. English words are not stemmed, so "last" does not match "lasts" and evidence is lower than it should be. Arabic has light prefix stemming.
+* Follow-up questions search on the current question only, so "what about the second one?" may find nothing.
+* No OCR: scanned PDFs fail with `no_text`. Arabic PDFs are unverified, and their text order depends on the PDF library.
+* OneDrive placeholder files and reparse points are rejected.
+* A hung PDF child is killed at 120 s and the whole import at 300 s. These limits are implemented; a hang has not been simulated.
+* The customer support template's handoff text is in Egyptian Arabic, so an English question gets an Arabic handoff unless the message is edited.
+* With evidence, the model can still invent. References are evidence to check, not proof.
+
+## Continuation: desktop lifecycle and compatibility (2026-11-02)
+
+Uncommitted work; no push. Claude implemented the single-instance plugin registration and shared window-reveal helper. Codex fetched `tauri-plugin-single-instance` 2.5.5 and updated the lockfile, extracted error normalization to `src-tauri/src/ai_error.rs`, and covered both legacy `Unknown method: ai_*` and structured `not_found / Unknown AI method` errors. Genuine missing-resource errors retain their code. Frontend types include `engine_outdated`; recovery copy explains tray copies and possible hosting interruption.
+
+The plugin is registered before other plugins and setup; subsequent launches show, unminimize and focus the existing main window. It cannot prevent a duplicate with an older binary that lacks the plugin. No engine upgrade, restart or shutdown is performed by this change.
+
+Claude's review caught and corrected misleading recovery copy: quitting the tray app only exits the shell, so reopening reconnects to the same engine. The message now recommends installing during a maintenance window and checking for an engine from another build folder if compatibility remains wrong. The installer cannot be assumed to stop engines outside its own installation. Dev and installed builds share the identifier and therefore the new single-instance lock; this does not isolate their engine pipe or data. Desktop testing must be coordinated.
+
+Review follow-ups (not changed here): conversation-open errors can be rendered as generic chat codes; the engine-unavailable notice still offers generic retry advice even for incompatible engines. These are presentation follow-ups, not evidence of successful old-engine recovery.
+
+Checks: lint, build and 32 frontend unit tests passed; browser preview passed 12 hosting and 8 AI checks (mock backend, not desktop/inference verification). `cargo test -p hostify-desktop --offline --locked --lib` passed all 7 tests, including compatibility normalization. Build retains its existing chunk-size warning. Arabic/encoding scan found no replacement characters or question-mark runs in changed text files; Arabic characters in the changed implementation files were preserved. Existing installer under `D:\Hostify-Build\rc-target\release\bundle\nsis` predates these changes; no new installer has been built or installed in this continuation. All Rust build output and command TEMP/TMP are on D:.
 
 Known leftovers, none blocking: dense lines remain in `src/ai/mock.ts`, `mockAssistants.ts` and `api.ts`, and `tests/ui/ai.test.mjs` is partly dense. The chat history budget still estimates one token per character, which is conservative.
 
 ## Working notes
 
 * Claude and Codex share implementation about evenly, at the user's request. Codex runs through the `codex:codex-rescue` plugin. Keep each task to one narrow goal with explicit tests; about 3 to 5 minutes of work has been reliable. Its report can arrive while its job is still running, so wait for the final result.
-* **Codex's shell has damaged non-ASCII text.** It wrote Arabic as literal `?` and its test then asserted the damaged text. Handle Arabic copy directly, and scan for damage after its edits.
+* **Codex's shell has damaged non-ASCII text.** It wrote Arabic as literal `?` and its test then asserted the damaged text. Handle Arabic copy directly, and scan for damage after its edits. Scan for `\u{3f}` escapes as well as `???`: in M3 it stored Arabic stopwords that way, and a plain `???` scan missed them.
 * Nothing has been pushed. No DNS, tunnel or public exposure was changed.

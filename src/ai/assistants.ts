@@ -32,5 +32,6 @@ export function templateConfig(template: string, model = 'qwen2.5:0.5b'): Assist
     handoff: { enabled: support, when: support ? ['refund', 'cancellation', 'complaint', 'unknown answer'] : [], message: support ? 'هحوّل طلبك لحد من فريق الدعم.' : '' },
     params: { temperature: 0.4, topP: 0.9, maxOutputTokens: 1024, numCtx: 4096 },
     knowledgeSourceIds: [],
+    ...(support || template === 'internal_knowledge' ? { grounding: 'sources_only' as const } : {}),
   };
 }

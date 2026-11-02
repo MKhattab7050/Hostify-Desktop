@@ -1,5 +1,5 @@
 /** Codes returned by the AI engine. */
-export type AiErrorCode = 'runtime_offline' | 'model_missing' | 'insufficient_memory' | 'queue_full' | 'context_overflow' | 'input_too_large' | 'timeout' | 'cancelled' | 'interrupted' | 'invalid_input' | 'not_found' | 'disabled' | 'internal';
+export type AiErrorCode = 'runtime_offline' | 'model_missing' | 'insufficient_memory' | 'queue_full' | 'context_overflow' | 'input_too_large' | 'timeout' | 'cancelled' | 'interrupted' | 'invalid_input' | 'not_found' | 'disabled' | 'engine_outdated' | 'internal' | 'unsupported_format' | 'file_too_large' | 'too_many_pages' | 'content_too_large' | 'extraction_failed' | 'extraction_timeout' | 'no_text' | 'encrypted_pdf' | 'duplicate' | 'unsafe_path' | 'source_unavailable';
 export interface AiError {
     code: AiErrorCode;
     message: string;
@@ -113,6 +113,7 @@ export interface Message {
     createdAt: string;
     status: 'complete' | 'stopped' | 'failed' | 'interrupted';
     usage?: AiUsage;
+    retrieval?: RetrievalInfo;
 }
 /** Conversation metadata returned by the list endpoint. */
 export interface ConversationSummary {
@@ -155,6 +156,7 @@ export interface AiChatEvent {
     error?: AiError;
     usage?: AiUsage;
     result?: AssistantResult;
+    retrieval?: RetrievalInfo;
 }
 export interface AiEvalEvent {
     opId: string;
@@ -186,7 +188,83 @@ export interface AssistantConfig {
   handoff: { enabled: boolean; when: string[]; message: string };
   params: { temperature: number; topP: number; maxOutputTokens: number; numCtx: number };
   knowledgeSourceIds: string[];
+  /** Omitted means off. */
+  grounding?: 'off' | 'sources_only';
 }
+export type KnowledgeKind = 'txt' | 'md' | 'pdf';
+export type RevisionStatus = 'queued' | 'extracting' | 'indexing' | 'ready' | 'failed' | 'cancelled' | 'interrupted' | 'superseded';
+export interface KnowledgeRevision {
+  id: string;
+  number: number;
+  status: RevisionStatus;
+  contentHash: string;
+  byteSize: number;
+  createdAt: string;
+  readyAt?: string;
+  pageCount?: number;
+  charCount?: number;
+  chunkCount?: number;
+  indexVersion?: number;
+  retrievalBackend?: 'lexical_fts5';
+  opId?: string;
+  error?: { code: string; message: string };
+}
+export interface KnowledgeSource {
+  id: string;
+  name: string;
+  kind: KnowledgeKind;
+  createdAt: string;
+  updatedAt: string;
+  /** Null until a revision has finished indexing. */
+  activeRevision: KnowledgeRevision | null;
+  /** Newer than the active revision while updating or after a failed update. */
+  latestRevision: KnowledgeRevision;
+  usedBy: { assistantId: string; assistantName: string; inDraft: boolean; publishedVersions: number[] }[];
+}
+export interface KnowledgeChunk {
+  ordinal: number;
+  text: string;
+  page?: number;
+  heading?: string;
+  lineStart?: number;
+  lineEnd?: number;
+}
+export interface KnowledgePassage {
+  label: string;
+  sourceId: string;
+  sourceName: string;
+  revisionId: string;
+  revisionNumber: number;
+  page?: number;
+  heading?: string;
+  lineStart?: number;
+  lineEnd?: number;
+  /** Empty once the source has been deleted. */
+  excerpt: string;
+  cited: boolean;
+  deleted?: boolean;
+  stale?: boolean;
+}
+export interface RetrievalInfo {
+  mode: 'keyword';
+  evidence: 'none' | 'weak' | 'matched';
+  passages: KnowledgePassage[];
+  omittedPassages: number;
+  unavailableSources: { id: string; name?: string }[];
+  invalidCitations: string[];
+}
+export interface KnowledgeEvent {
+  opId: string;
+  sourceId: string;
+  revisionId: string;
+  phase: 'queued' | 'extracting' | 'chunking' | 'indexing' | 'ready' | 'failed' | 'cancelled' | 'deleted';
+  pagesDone?: number;
+  pagesTotal?: number;
+  chunksDone?: number;
+  chunksTotal?: number;
+  error?: { code: string; message: string };
+}
+export type KnowledgeOp = { opId: string; sourceId: string; revisionId: string };
 export interface Assistant {
   id: string;
   userId: string;
@@ -214,4 +292,5 @@ export interface EvalResult {
   passed: boolean;
   checks: { name: string; passed: boolean; detail: string }[];
   output: string;
+  retrieval?: RetrievalInfo;
 }

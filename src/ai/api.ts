@@ -65,6 +65,22 @@ export const aiChatStop = (opId: string) => call<{
 export const onAiOp = (cb: (event: AiOpEvent) => void) => subscribe('ai_op', cb);
 export const onAiChat = (cb: (event: AiChatEvent) => void) => subscribe('ai_chat', cb);
 
+/** Native file picker in the app; a fixed sample path in the browser preview. */
+export async function pickKnowledgeFile(): Promise<string | null> {
+    if (!isTauri)
+        return (window as unknown as { __hostifyMockPath?: string }).__hostifyMockPath ?? 'C:\\Users\\you\\Documents\\returns-policy.md';
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke<string | null>('pick_path', { kind: 'knowledge' });
+}
+export const aiKnowledgeSources = (query?: string) => call<import('./types').KnowledgeSource[]>('ai_knowledge_sources', { query });
+export const aiKnowledgeImport = (path: string, onDuplicate?: 'reject' | 'keep_both') => call<import('./types').KnowledgeOp>('ai_knowledge_import', { path, onDuplicate });
+export const aiKnowledgeReplace = (id: string, path: string) => call<import('./types').KnowledgeOp | { unchanged: true }>('ai_knowledge_replace', { id, path });
+export const aiKnowledgeReindex = (id: string) => call<import('./types').KnowledgeOp>('ai_knowledge_reindex', { id });
+export const aiKnowledgeDelete = (id: string, confirmName: string) => call<{ ok: true; draftsUpdated: number }>('ai_knowledge_delete', { id, confirmName });
+export const aiKnowledgePreview = (id: string, offset = 0, limit = 20) => call<{ revision: import('./types').KnowledgeRevision; total: number; chunks: import('./types').KnowledgeChunk[] }>('ai_knowledge_preview', { id, offset, limit });
+export const aiKnowledgeSearch = (query: string, sourceIds?: string[]) => call<Pick<import('./types').RetrievalInfo, 'mode' | 'evidence' | 'passages'>>('ai_knowledge_search', { query, sourceIds });
+export const onAiKnowledge = (cb: (event: import('./types').KnowledgeEvent) => void) => subscribe('ai_knowledge', cb);
+
 export const aiAssistants = () => call<import('./types').Assistant[]>('ai_assistants');
 export const aiAssistant = (id: string) => call<import('./types').Assistant>('ai_assistant', { id });
 export const aiAssistantCreate = (name: string, description?: string, template?: string) => call<import('./types').Assistant>('ai_assistant_create', { name, description, template });

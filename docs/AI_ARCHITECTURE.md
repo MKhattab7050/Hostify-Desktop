@@ -6,7 +6,7 @@ This document describes the intended boundaries and the current partial implemen
 
 - Runtime adapter (partial): `hostify-ai` owns an abstract runtime and loopback-only Ollama HTTP implementation. It must never manage the lifetime or configuration of an external Ollama. Official API: https://github.com/ollama/ollama/blob/main/docs/api.md. `/api/tags` lists installed models, `/api/ps` loaded models, `/api/pull` and `/api/chat` stream NDJSON, `/api/show` returns model information; an empty chat with `keep_alive: 0` unloads. Ignore `message.thinking` and filter `<think>` blocks across chunk boundaries before any persistence or event.
 - Orchestration (partial): bounded scheduler, timeouts, cancellation, durable operation states and per-user conversation access inside `hostify-ai`. AI jobs must be spawned independently of pipe handling and site supervision.
-- Knowledge (later): ingestion, indexing and retrieval under `ai/knowledge`, with user ownership and citations; no model retraining.
+- Knowledge (M3): `hostify-ai/src/knowledge` holds extraction, chunking, normalization, FTS5 BM25 retrieval behind a `Retriever` trait, and revision storage. `hostify-engine/src/ai_knowledge.rs` runs the bounded import queue and extracts PDFs in a child process inside a job object, because release builds use `panic = "abort"` and a parser panic in the engine would stop hosting. Data stays under `ai/knowledge` and `ai/ai.db`, scoped to the owner. Search is keyword only. Documents never retrain the model.
 - Policy/auth (later): user-scoped authorization and nonrecoverable API-key verifiers. Secret material belongs in the existing credential store or vault, not SQLite plaintext.
 - Gateway (later): a distinct listener and routes, never the engine pipe, website routes or Ollama management API. `hostify-control` account HTTP code is local-development-only and explicitly lacks production TLS, MFA and rate limiting; it is a reference, not an Internet-ready gateway.
 - UI: job B owns `src/ai` and workspace integration. IPC and event payloads are the boundary; there is no Tauri dependency in the AI crate.
@@ -45,7 +45,7 @@ Status columns mean independently demonstrated, not merely designed. Test-double
 | Scheduler, cancellation and limits | 1 | Partial | Queue saturation, input limits, chat stop and timeout | No | Real runtime unavailable |
 | Settings, privacy and operational logs | 1 | Settings and partial redaction | Unit tests | N/A | No |
 | Assistants and instructions | 2 | Engine: storage, immutable versions, assistant chat, test and evaluation runs. Desktop UI connected, not yet driven end to end | Engine through dispatch: streaming, markers, versions, stop, limits, evaluation. Frontend against mock data only | No | Real runtime unavailable |
-| Knowledge and retrieval | 3 | No | No | No | Real runtime unavailable |
+| Knowledge and retrieval | 3 | Engine and UI: txt, md, text PDF, keyword search, revisions, references, delete. No semantic search or OCR. Desktop UI not driven end to end | Engine through dispatch: import, PDF child process, grounding, citations, update, cancel, delete. Frontend against mock data only | Partial: `live_knowledge_answers` with `qwen2.5:0.5b`, 3 runs. Conflicting sources not disclosed and no citations emitted | No |
 | API gateway and keys | 4 | No | No | No | Real runtime unavailable |
 | Remote access, administration and hardening | 5-6 | No | No | No | Real runtime unavailable |
 

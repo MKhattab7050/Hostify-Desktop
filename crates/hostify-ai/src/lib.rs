@@ -7,6 +7,8 @@ use std::{net::IpAddr, path::Path};
 pub enum Error {
     #[error("invalid input")]
     InvalidInput,
+    #[error("source unavailable")]
+    SourceUnavailable,
     #[error("invalid loopback runtime URL")]
     InvalidUrl,
     #[error(transparent)]
@@ -87,6 +89,8 @@ impl AiDatabase {
     /// Open another connection without applying startup interruption recovery.
     pub fn open_existing(data_dir: &Path) -> Result<Self, Error> {
         let db = Connection::open(data_dir.join("ai").join("ai.db"))?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self(db))
     }
@@ -94,6 +98,8 @@ impl AiDatabase {
         let dir = data_dir.join("ai");
         std::fs::create_dir_all(&dir)?;
         let mut db = Connection::open(dir.join("ai.db"))?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         let tx = db.transaction()?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -105,7 +111,7 @@ impl AiDatabase {
                 CREATE INDEX messages_user_conversation ON messages(user_id, conversation_id);
                 CREATE TABLE operations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
                 PRAGMA user_version = 1;")?;
-        } else if version > 3 {
+        } else if version > 4 {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
         if version < 2 {
@@ -119,6 +125,22 @@ impl AiDatabase {
         if version < 3 {
             tx.execute_batch("ALTER TABLE conversations ADD COLUMN assistant_id TEXT; ALTER TABLE conversations ADD COLUMN assistant_version INTEGER; PRAGMA user_version = 3;")?;
         }
+        if version < 4 {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN retrieval_json TEXT;
+                CREATE TABLE knowledge_sources (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, active_revision_id TEXT, UNIQUE(id,user_id));
+                CREATE TABLE knowledge_revisions (id TEXT PRIMARY KEY, source_id TEXT NOT NULL, user_id TEXT NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL, content_hash TEXT NOT NULL, byte_size INTEGER NOT NULL, created_at TEXT NOT NULL, ready_at TEXT, page_count INTEGER, char_count INTEGER, chunk_count INTEGER, index_version INTEGER, retrieval_backend TEXT, op_id TEXT, error_code TEXT, error_message TEXT, FOREIGN KEY(source_id,user_id) REFERENCES knowledge_sources(id,user_id) ON DELETE CASCADE, UNIQUE(source_id,number));
+                CREATE INDEX knowledge_revisions_owner ON knowledge_revisions(user_id,source_id);
+                CREATE TABLE knowledge_chunks (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, revision_id TEXT NOT NULL REFERENCES knowledge_revisions(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, text TEXT NOT NULL, normalized TEXT NOT NULL, page INTEGER, heading TEXT, line_start INTEGER, line_end INTEGER, UNIQUE(revision_id,ordinal));
+                CREATE VIRTUAL TABLE knowledge_fts USING fts5(normalized, content='knowledge_chunks', content_rowid='id');
+                CREATE TRIGGER knowledge_chunks_ai AFTER INSERT ON knowledge_chunks BEGIN INSERT INTO knowledge_fts(rowid,normalized) VALUES(new.id,new.normalized); END;
+                CREATE TRIGGER knowledge_chunks_ad AFTER DELETE ON knowledge_chunks BEGIN INSERT INTO knowledge_fts(knowledge_fts,rowid,normalized) VALUES('delete',old.id,old.normalized); END;
+                CREATE TRIGGER knowledge_chunks_au AFTER UPDATE ON knowledge_chunks BEGIN INSERT INTO knowledge_fts(knowledge_fts,rowid,normalized) VALUES('delete',old.id,old.normalized); INSERT INTO knowledge_fts(rowid,normalized) VALUES(new.id,new.normalized); END;
+                CREATE TABLE message_references (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, source_id TEXT NOT NULL, source_name TEXT NOT NULL, revision_id TEXT NOT NULL, revision_number INTEGER NOT NULL, label TEXT NOT NULL, page INTEGER, heading TEXT, line_start INTEGER, line_end INTEGER, excerpt TEXT NOT NULL, cited INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX message_references_owner_source ON message_references(user_id,source_id);
+                PRAGMA user_version = 4;")?;
+        }
+        tx.execute("DELETE FROM knowledge_chunks WHERE revision_id IN (SELECT id FROM knowledge_revisions WHERE status IN ('queued','extracting','indexing'))", [])?;
+        tx.execute("UPDATE knowledge_revisions SET status='interrupted', error_code='interrupted', error_message='Import was interrupted. Please try again.' WHERE status IN ('queued','extracting','indexing')", [])?;
         tx.execute(
             "UPDATE messages SET status='interrupted' WHERE status='streaming'",
             [],
@@ -153,6 +175,43 @@ impl AiDatabase {
 mod tests {
     use super::*;
     #[test]
+    fn migration_v3_preserves_data_and_fts5_works() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = AiDatabase::open(dir.path()).unwrap();
+            db.create_conversation("owner", "c", "kept", None).unwrap();
+            db.0.execute_batch("DROP TRIGGER knowledge_chunks_ai; DROP TRIGGER knowledge_chunks_ad; DROP TRIGGER knowledge_chunks_au; DROP TABLE knowledge_fts; DROP TABLE knowledge_chunks; DROP TABLE knowledge_revisions; DROP TABLE knowledge_sources; DROP TABLE message_references; ALTER TABLE messages DROP COLUMN retrieval_json; PRAGMA user_version=3;").unwrap();
+        }
+        let db = AiDatabase::open(dir.path()).unwrap();
+        assert_eq!(
+            db.get_conversation("owner", "c")
+                .unwrap()
+                .unwrap()
+                .conversation
+                .title,
+            "kept"
+        );
+        let version: i64 =
+            db.0.pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+        assert_eq!(version, 4);
+        db.0.execute(
+            "INSERT INTO knowledge_sources VALUES('s','owner','name','txt','now','now',NULL)",
+            [],
+        )
+        .unwrap();
+        db.0.execute("INSERT INTO knowledge_revisions(id,source_id,user_id,number,status,content_hash,byte_size,created_at) VALUES('r','s','owner',1,'ready','hash',1,'now')", []).unwrap();
+        db.0.execute("INSERT INTO knowledge_chunks(user_id,revision_id,ordinal,text,normalized) VALUES('owner','r',0,'hello','hello')", []).unwrap();
+        let hits: i64 =
+            db.0.query_row(
+                "SELECT count(*) FROM knowledge_fts WHERE knowledge_fts MATCH 'hello'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+    }
+    #[test]
     fn rejects_non_loopback_and_unsafe_urls() {
         for url in [
             "http://example.com:11434",
@@ -178,7 +237,7 @@ mod tests {
         .unwrap();
         assert!(
             db.0.execute(
-                "INSERT INTO messages VALUES ('m','c','other','user','text','now','complete',NULL)",
+                "INSERT INTO messages(id,conversation_id,user_id,role,content,created_at,status,usage) VALUES ('m','c','other','user','text','now','complete',NULL)",
                 []
             )
             .is_err()
@@ -194,7 +253,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            db.0.execute("INSERT INTO messages VALUES ('m','c','owner','assistant','partial','now','streaming',NULL)", []).unwrap();
+            db.0.execute("INSERT INTO messages(id,conversation_id,user_id,role,content,created_at,status,usage) VALUES ('m','c','owner','assistant','partial','now','streaming',NULL)", []).unwrap();
             let mut s = db.settings().unwrap();
             s.num_ctx = 8192;
             db.set_settings(&s).unwrap();
@@ -224,3 +283,4 @@ pub mod assistant;
 
 mod assistant_repository;
 
+pub mod knowledge;

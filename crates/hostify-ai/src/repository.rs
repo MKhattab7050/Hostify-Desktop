@@ -22,6 +22,8 @@ pub struct Message {
     pub created_at: String,
     pub status: String,
     pub usage: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConversationDetail {
@@ -73,7 +75,7 @@ impl AiDatabase {
             return Ok(None);
         };
         let mut stmt = self.0.prepare("SELECT id,role,content,created_at,status,usage FROM messages WHERE user_id=?1 AND conversation_id=?2 ORDER BY rowid")?;
-        let messages = stmt
+        let mut messages: Vec<Message> = stmt
             .query_map(params![user_id, id], |r| {
                 let usage: Option<String> = r.get(5)?;
                 Ok(Message {
@@ -83,9 +85,13 @@ impl AiDatabase {
                     created_at: r.get(3)?,
                     status: r.get(4)?,
                     usage: usage.and_then(|v| serde_json::from_str(&v).ok()),
+                    retrieval: None,
                 })
             })?
             .collect::<Result<_, _>>()?;
+        for message in &mut messages {
+            message.retrieval = self.knowledge_message_retrieval(user_id, &message.id)?;
+        }
         Ok(Some(ConversationDetail {
             conversation,
             messages,

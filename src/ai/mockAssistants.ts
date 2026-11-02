@@ -1,8 +1,14 @@
 ﻿import { templateConfig, validateDraft } from './assistants';
+import { mockRetrieve } from './mockKnowledge';
 import type { Assistant, AssistantConfig, EvalCase, EvalResult } from './types';
 
 const pending = new Map<string, () => void>();
 export function stopMockAssistant(opId: string) { pending.get(opId)?.(); }
+/** Source IDs of an assistant's published version, for the preview chat. */
+export function mockPublishedSources(id: string): string[] {
+  const version = assistants.find(item => item.id === id)?.publishedVersion;
+  return version ? versions[id]?.[version]?.knowledgeSourceIds ?? [] : [];
+}
 const now = () => new Date().toISOString();
 const support = templateConfig('customer_support');
 const initial = (id: string, name: string, template: string, published: boolean): Assistant => ({
@@ -87,11 +93,21 @@ export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: 
       const config = args.target === 'draft' ? item.draft : versions[id]?.[Number(args.target)];
       if (!config || validateDraft(config, installed, maxTokens, maxCtx).length) throw { code: 'invalid_input', message: 'Assistant configuration is invalid or its model is missing.' };
       const messages = args.messages as { content: string }[];
-      const output = answer(messages[messages.length - 1]?.content ?? '');
+      const question = messages[messages.length - 1]?.content ?? '';
+      const retrieval = config.knowledgeSourceIds.length ? mockRetrieve(config.knowledgeSourceIds, question) : undefined;
+      const noEvidence = retrieval?.evidence === 'none' && config.grounding === 'sources_only';
+      const cited = retrieval?.passages[0];
+      const output = noEvidence
+        ? { text: config.fallback.message, result: { kind: 'fallback', reason: 'no_evidence' } }
+        : cited
+          ? { text: `${cited.excerpt} [${cited.label}]`, result: { kind: 'answer' } }
+          : answer(question);
+      const finalRetrieval = retrieval && { ...retrieval, passages: retrieval.passages.map((passage, index) => ({ ...passage, cited: index === 0 })) };
       const opId = crypto.randomUUID();
       pending.set(opId, () => { pending.delete(opId); emit('ai_chat', { opId, conversationId: null, messageId: null, done: true, status: 'stopped' }); });
+      if (retrieval) setTimeout(() => { if (pending.has(opId)) emit('ai_chat', { opId, conversationId: null, messageId: null, retrieval }); }, 50);
       setTimeout(() => { if (pending.has(opId)) emit('ai_chat', { opId, conversationId: null, messageId: null, delta: output.text }); }, 100);
-      setTimeout(() => { if (pending.delete(opId)) emit('ai_chat', { opId, conversationId: null, messageId: null, done: true, status: 'complete', result: output.result }); }, 250);
+      setTimeout(() => { if (pending.delete(opId)) emit('ai_chat', { opId, conversationId: null, messageId: null, done: true, status: 'complete', result: output.result, retrieval: finalRetrieval }); }, 250);
       return { opId };
     }
     case 'ai_eval_run': {

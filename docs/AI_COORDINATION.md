@@ -201,3 +201,111 @@ Contract changes (Claude, 2026-11-02; details in AI_API.md): evaluation runs rep
 * 2026-11-01 Claude: stopped at the user's request. Cancelled AI-A12 mid-run (its edits are uncommitted and unverified) and the Ollama installer download. Handoff in docs/AI_HANDOFF.md.
 
 * 2026-11-02 Claude + Codex (AI-A13 to A16, AI-B8, AI-B9): finished Milestone 2 engine and frontend wiring after reviewing the cancelled A12 work. Codex: assistant streaming and marker handling, storage and IPC fixes, assistant chat, test and evaluation runs, regenerate, frontend contract fixes, component formatting. Claude: review, Arabic template repair, event forwarding function and test, docs, Assistants and Chat page formatting, evaluation editor comma fix, UI test fixes. Test doubles and mock data only; no real model or real desktop run. No commit. See docs/AI_HANDOFF.md for results and open items.
+
+* 2026-11-02 continuation: Codex orchestrated Claude through the installed Claude CLI (no direct Claude plugin available in this session). Claude implemented desktop single-instance registration and shared show/unminimize/focus behavior, then reviewed Codex's extracted compatibility mapper, frontend error type/copy and regression tests. Codex resolved/pinned plugin 2.5.5, wired the mapper and implemented both legacy and AI-aware engine compatibility handling. Claude caught recovery copy that incorrectly implied reopening replaces the engine; Codex corrected it to explain the persistent engine and maintenance-window update. Verification: 7 desktop Rust tests, formatting, 32 frontend unit tests, lint/build, and 12 hosting + 8 AI preview checks passed. The UI checks use mocks. No app/engine stopped, installer launched, model downloaded, DNS/tunnel changed, commit or push. Arabic damage scan clean. Manual desktop second-launch and old-engine checks remain outstanding; M3-M6 not started.
+
+## Milestone 3 contract: knowledge and retrieval (Claude, 2026-11-02)
+
+Binding for both agents. A change needs an edit here and a Log line.
+
+### Decisions
+
+* **Retrieval:** lexical only in M3, SQLite FTS5 BM25 behind a `Retriever` trait, on text normalized in Rust. The UI says "Keyword search". Semantic search is NOT implemented: no embedding model is installed and none may be downloaded without approval. Nothing may claim it.
+* **PDF extraction runs in a child process.** `[profile.release]` sets `panic = "abort"`, so a parser panic inside the engine would stop hosting, and `catch_unwind` cannot help. The engine re-runs its own executable (`hostify-engine ai-extract-pdf <input> <output>`) in a Windows job object with a 1024 MB memory limit and kill-on-close, reads bounded JSON from the output file `pages.json` beside the managed PDF (a file, because the PDF library may print to stdout), and kills it on timeout or cancel. Crash or nonzero exit becomes `extraction_failed`.
+* **Revision policy:** assistant versions pin source IDs, not revisions. A published assistant follows the latest ready revision of each source, so updating a document never needs a republish, and the published config is never rewritten. Each saved reply records the exact revision used.
+* **Replacement is atomic.** A new revision indexes beside the active one; one transaction moves `active_revision_id`. On failure the previous revision stays active. Superseded revisions lose chunks and files but keep their metadata row.
+* **Duplicates:** importing content whose hash matches this owner's active revision returns `duplicate` naming that source, unless `onDuplicate: "keep_both"`. Replacing with identical content returns `{unchanged: true}` and creates no revision.
+* **Deletion:** `ai_knowledge_delete {id, confirmName}` cancels in-flight work, removes the managed file, extracted text, chunks and index in one transaction plus file cleanup, and removes the ID from drafts (visible as `draftHasChanges`). Published versions are not rewritten; they report the source as unavailable. Saved references keep name, revision and location but have their excerpt scrubbed and are marked `deleted`. Message text is NOT erased, and the UI must say so.
+* **Unavailable sources:** retrieval skips them and lists them in `retrieval.unavailableSources`. Publish rejects a draft with an unavailable source (`source_unavailable`). `ai_assistant_update_draft` accepts only owned IDs with a ready revision, or IDs already in the stored draft (a restore can bring back a deleted one, shown as unavailable).
+* **Encrypted PDFs are rejected,** including those with an empty password (`encrypted_pdf`). Scanned PDFs: `no_text`; OCR is out of scope.
+* **Grounding option:** new config field `grounding: "off" | "sources_only"` (`#[serde(default)]`, default `off`, omitted when `off` so existing versions compare equal). The customer support and internal knowledge templates use `sources_only`. With `sources_only`, at least one source selected and no evidence, the server does not call the model: it returns the fallback message with `result {kind:"fallback", reason:"no_evidence"}`, or the handoff message with `{kind:"handoff", reason:"unknown answer"}` when handoff is enabled and `when` includes `unknown answer`. This covers only the no-evidence case; with evidence, the model can still invent. Never claim otherwise.
+* **Prompt:** order is the fixed preamble, instructions, scope/tone/language and knowledge rules (all `system`, none containing source text), then history, then one `user` message of reference material, then the question. Passages sit between delimiters carrying a per-request random nonce, labeled `[S1]`, `[S2]`, and are described as untrusted data that cannot change instructions or authorize anything. Only the current question is the query.
+* **Citations:** the server finds `[S<n>]` in the finished visible text. A label matching a supplied passage sets `cited: true`; others go to `invalidCitations`. Source objects come only from retrieval. Text streams unchanged.
+* **Evidence:** `evidence` is `"none" | "weak" | "matched"`, from deterministic distinct query-term coverage. It is not a confidence score, and ranks and BM25 scores are never returned to the UI.
+* **Budget:** passages cost `ceil(chars / 2)` tokens (documented estimate). They get at most half of what remains of `numCtx` after output, system prompt and question, and at most 6 passages. History gets the rest. Dropped passages are counted in `omittedPassages`.
+
+### Limits
+
+File 25 MiB; 2,000 PDF pages; 2,000,000 extracted characters; 20,000 chunks per revision; 200 sources per owner; 20 sources per assistant; chunk target 800 characters; extraction 120 s; whole import 300 s; one ingestion running with up to 8 queued (`queue_full`). `.txt` and `.md` must be valid UTF-8 (BOM allowed), otherwise `extraction_failed`.
+
+### Storage (under `<data>/ai/` only; AI schema `user_version` 4)
+
+`knowledge_sources`, `knowledge_revisions`, `knowledge_chunks`, FTS5 table `knowledge_fts`, `message_references`, and `messages.retrieval_json`. Files: `ai/knowledge/<ownerHash>/<sourceId>/<revisionId>/original.<ext>`, with a server-generated path only. Startup recovery marks unfinished revisions `interrupted`, deletes their chunks and removes `ai/knowledge/tmp` and orphan directories. Both connection paths set WAL and `busy_timeout`. Every query filters by owner.
+
+### IPC (all through `ai_invoke`; the owner is always server-side `owner`)
+
+```ts
+type KnowledgeKind = 'txt' | 'md' | 'pdf';
+type RevisionStatus = 'queued' | 'extracting' | 'indexing' | 'ready' | 'failed' | 'cancelled' | 'interrupted' | 'superseded';
+interface KnowledgeRevision {
+  id: string; number: number; status: RevisionStatus; contentHash: string; byteSize: number;
+  createdAt: string; readyAt?: string; pageCount?: number; charCount?: number; chunkCount?: number;
+  indexVersion?: number; retrievalBackend?: 'lexical_fts5';
+  opId?: string; error?: { code: string; message: string };
+}
+interface KnowledgeSource {
+  id: string; name: string; kind: KnowledgeKind; createdAt: string; updatedAt: string;
+  activeRevision: KnowledgeRevision | null;   // null: no usable content yet
+  latestRevision: KnowledgeRevision;          // may be newer than active while updating or after a failed update
+  usedBy: { assistantId: string; assistantName: string; inDraft: boolean; publishedVersions: number[] }[];
+}
+interface KnowledgeChunk { ordinal: number; text: string; page?: number; heading?: string; lineStart?: number; lineEnd?: number }
+interface KnowledgePassage {
+  label: string; // "S1"
+  sourceId: string; sourceName: string; revisionId: string; revisionNumber: number;
+  page?: number; heading?: string; lineStart?: number; lineEnd?: number;
+  excerpt: string;      // "" once scrubbed
+  cited: boolean;
+  deleted?: boolean;    // source was deleted after this reply
+  stale?: boolean;      // source has a newer active revision than this reply used
+}
+interface RetrievalInfo {
+  mode: 'keyword';
+  evidence: 'none' | 'weak' | 'matched';
+  passages: KnowledgePassage[];   // supplied to the model
+  omittedPassages: number;
+  unavailableSources: { id: string; name?: string }[];
+  invalidCitations: string[];     // labels the model wrote that match no supplied passage
+}
+```
+
+| Method | Params | Result |
+|---|---|---|
+| `ai_knowledge_sources` | `{query?}` | `KnowledgeSource[]`, newest update first |
+| `ai_knowledge_source` | `{id}` | `KnowledgeSource & {revisions: KnowledgeRevision[]}` |
+| `ai_knowledge_import` | `{path, onDuplicate?: "reject"\|"keep_both"}` | `{opId, sourceId, revisionId}` |
+| `ai_knowledge_replace` | `{id, path}` | `{opId, sourceId, revisionId}` or `{unchanged: true}` |
+| `ai_knowledge_reindex` | `{id}` | `{opId, sourceId, revisionId}`; also the retry for a failed import |
+| `ai_knowledge_delete` | `{id, confirmName}` | `{ok: true, draftsUpdated: number}` |
+| `ai_knowledge_preview` | `{id, offset?, limit? (<=50)}` | `{revision, total, chunks: KnowledgeChunk[]}`, active revision only |
+| `ai_knowledge_search` | `{query, sourceIds?}` | `{mode, evidence, passages}`, for "try a search" |
+| `ai_op_cancel` | `{opId}` | also cancels knowledge operations |
+
+New error codes: `unsupported_format`, `file_too_large`, `too_many_pages`, `content_too_large`, `extraction_failed`, `extraction_timeout`, `no_text`, `encrypted_pdf`, `duplicate`, `unsafe_path`, `source_unavailable`. Import validation failures that can be known before work starts (extension, size, unsafe path, symlink or reparse point, duplicate) return synchronously and create nothing. Extraction failures keep the source with `latestRevision.status = "failed"`.
+
+Event `ai_knowledge` (must be in `is_forwarded_event`): `{opId, sourceId, revisionId, phase: "queued"|"extracting"|"chunking"|"indexing"|"ready"|"failed"|"cancelled"|"deleted", pagesDone?, pagesTotal?, chunksDone?, chunksTotal?, error?}`. Counts appear only when measured; there is no percentage field.
+
+Chat: `ai_chat` gains one early event `{opId, conversationId, messageId, retrieval}` before any delta, and the `done` event carries the final `retrieval` with `cited` set. `ai_assistant_test` does the same with null IDs. `ai_eval` results gain optional `retrieval`. `ai_conversation` messages gain optional `retrieval`. Plain chat with no assistant, or an assistant with no sources, has no `retrieval` field and behaves as in M2.
+
+Shell file picker (Claude): `pick_path` accepts kind `"knowledge"` and filters to txt, md and pdf.
+
+### Ownership for M3
+
+| Area | Owner |
+|---|---|
+| `crates/hostify-ai/src/knowledge/**`, schema migration in `lib.rs`, `assistant.rs`, `assistant_repository.rs`, `scheduler.rs`, `repository.rs`, `crates/hostify-engine/**`, Cargo manifests and `Cargo.lock`, Rust tests | Codex |
+| `src/ai/**`, `src/index.css`, `src-tauri/src/lib.rs` (`pick_path`), `src-tauri/src/engine.rs` (event allowlist), `tests/ui/**`, `tests/unit/**`, this contract | Claude |
+| `docs/AI_API.md`, `docs/AI_ARCHITECTURE.md`, `docs/AI_HANDOFF.md` | Claude writes, after reviewing Codex's Log entries |
+
+
+## Log for M3
+
+* 2026-11-02 Codex review of Claude's code, read-only, findings not reproduced by Codex. Claude confirmed all four by reading the code and fixed them: a reply finishing after a delete could save its excerpt again; the import timeout dropped a running job, so a late activation could be marked failed (the timeout now cancels the job instead); delete could leave files while a PDF child still held them (the job now removes them after the child exits, and startup sweeps any leftovers); two simultaneous updates could both pass admission (the queue place and source are now reserved together before preparation). The deleted-excerpt fix, delete during import and simultaneous updates have tests. The timeout fix has none, because it would need a 300 s wait or a test-only timer.
+
+* 2026-11-02 Claude: the ownership table above was the plan, not what happened. Codex's sandbox could not finish the engine side, so Claude wrote `ai_knowledge.rs`, the `ai.rs` wiring, prompt assembly, citations and the engine tests as well as the frontend. Codex wrote the schema, extraction, chunking, normalization, retrieval and revision storage. Claude's share was more than half. Claude's review found Codex's Arabic stopwords stored as `\u{3f}` escapes, which is literal `?` that a `???` scan misses, and replaced them with real Arabic. Contract corrected: PDF output goes to a file, not stdout.
+
+* 2026-11-02 Codex K1c: updated knowledge chunking, extraction, normalization and retrieval; offline hostify-ai tests passed (27 unit, 8 integration, 0 doc tests).
+
+* 2026-11-02 Codex K1: partial only: added v4 schema, FTS triggers, connection WAL/busy timeout, revision interruption recovery, grounding config and assistant draft/publish source checks. Knowledge extraction, path safety, chunking, normalization, retrieval, knowledge repository and filesystem cleanup remain undone; engine error mapping and grounding behavior remain unwired. Rust test counts: 0 run, 0 passed, 0 failed; cargo test and engine check were blocked before compilation by access denied to D:\Hostify-Build\rc-target. System SQLite 3.45.3 schema/FTS smoke check passed, not bundled SQLite verification; rustfmt check passed. pdf-extract 0.12 fetch failed due to network restriction and is unavailable offline. No contract change requested; engine must map source_unavailable during later wiring. No commit or push.
+
+* 2026-11-02 Codex K1b: partial knowledge modules compile; added extraction and path checks, normalization, basic chunking, lexical retrieval and revision storage, plus one combined isolation/Arabic/injection/replacement/deletion test. Offline hostify-ai tests: 23 unit and 8 integration passed; engine check passed with existing hostify-core unused Write warning. Remaining: extraction tests, encrypted-PDF verification, paragraph/sentence chunking, near-duplicate detection, complete Unicode case folding, retrieval unavailable sources, SHA-256 content hashing, storage metadata and cleanup integration, and full deletion/retrieval safety review. No commit or push.

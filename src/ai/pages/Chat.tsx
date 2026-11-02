@@ -10,7 +10,7 @@ import { MessageView } from '../components/MessageView';
 import { Composer } from '../components/Composer';
 
 export function Chat() {
-  const { conversations, conversation, models, settings, chatOp, chatError, refresh, open } = useAi();
+  const { conversations, conversation, models, settings, chatOp, chatError, openError, refresh, open } = useAi();
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
   const [model, setModel] = useState('');
@@ -108,7 +108,7 @@ export function Chat() {
     await refresh(['conversations']);
   };
 
-  const failure = err || (chatError ? chatErrorMessage(chatError) : '');
+  const failure = err || openError || (chatError ? chatErrorMessage(chatError) : '');
   const last = conversation?.messages[conversation.messages.length - 1];
   const status = chatOp
     ? 'Generating…'

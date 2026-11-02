@@ -1,5 +1,6 @@
 //! Headless Hostify engine and its per-user control protocol.
 pub mod ai;
+pub mod ai_knowledge;
 #[cfg(windows)]
 pub mod cli;
 pub mod guardian;

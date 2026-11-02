@@ -2,6 +2,10 @@ use crate::{AiDatabase, Error, assistant::AssistantConfig};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+fn source_ready(db: &rusqlite::Connection, user: &str, source: &str) -> Result<bool, Error> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM knowledge_sources s JOIN knowledge_revisions r ON r.id=s.active_revision_id AND r.source_id=s.id AND r.user_id=s.user_id WHERE s.user_id=?1 AND s.id=?2 AND r.status='ready')", params![user,source], |r| r.get(0))?)
+}
+
 type AssistantRow = (String, String, Option<String>, String, String, Option<i64>);
 
 impl AiDatabase {
@@ -69,7 +73,26 @@ impl AiDatabase {
             return Err(Error::InvalidInput);
         }
         draft.validate(&self.settings()?)?;
-        Ok(self.0.execute("UPDATE assistants SET draft_json=?3,name=COALESCE(?4,name),description=COALESCE(?5,description),draft_updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id=?1 AND id=?2",params![user,id,serde_json::to_string(draft)?,name,description])? != 0)
+        let tx = self.0.unchecked_transaction()?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT draft_json FROM assistants WHERE user_id=?1 AND id=?2",
+                params![user, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let old: AssistantConfig = serde_json::from_str(&stored)?;
+        for source in &draft.knowledge_source_ids {
+            if !old.knowledge_source_ids.contains(source) && !source_ready(&tx, user, source)? {
+                return Err(Error::SourceUnavailable);
+            }
+        }
+        let changed = tx.execute("UPDATE assistants SET draft_json=?3,name=COALESCE(?4,name),description=COALESCE(?5,description),draft_updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id=?1 AND id=?2",params![user,id,serde_json::to_string(draft)?,name,description])? != 0;
+        tx.commit()?;
+        Ok(changed)
     }
     pub fn publish_assistant(
         &self,
@@ -92,6 +115,11 @@ impl AiDatabase {
             return Err(Error::InvalidInput);
         }
         config.validate(&self.settings()?)?;
+        for source in &config.knowledge_source_ids {
+            if !source_ready(&tx, user, source)? {
+                return Err(Error::SourceUnavailable);
+            }
+        }
         let version: i64 = tx.query_row(
             "SELECT COALESCE(MAX(version),0)+1 FROM assistant_versions WHERE assistant_id=?1",
             [id],

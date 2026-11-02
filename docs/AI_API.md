@@ -6,6 +6,8 @@ The Tauri `ai_invoke` command forwards `ai_*` calls to the engine. Pushed events
 
 All AI methods act as the fixed local user `owner`. Clients cannot choose a user.
 
+The desktop shell normalizes missing AI capabilities to `engine_outdated`, for both legacy `Unknown method: ai_*` strings and `not_found / Unknown AI method` responses from AI-aware engines. Ordinary `not_found` resources keep their original code. This is a compatibility hint, not a version handshake; it never restarts or upgrades the connected engine.
+
 ## Status, models and settings
 
 The engine implements status, hardware, catalog, models, settings, and owner-scoped conversation CRUD and export. `ai_model_delete` requires an exact `confirmName`. Model load and unload use Ollama's keep-alive API.
@@ -60,6 +62,24 @@ An assistant includes `draftHasChanges`, and `versions` newest first. Publishing
 * At the end: `{opId, done: true, status: "complete" | "stopped" | "failed", results, error?}`
 
 A result is `{caseId, passed, checks: [{name, passed, detail}], output}`. Finished results are kept when a run stops or fails. A case too large for the context fails its `input` check and the run continues. Checks only look for words and markers; they do not prove an answer is correct.
+
+## Knowledge
+
+Keyword search only, on `.txt`, `.md` and PDFs with a text layer. Documents do not retrain the model. Types and limits are in `docs/AI_COORDINATION.md`, "Milestone 3 contract".
+
+`ai_knowledge_sources {query?}`, `ai_knowledge_source {id}`, `ai_knowledge_preview {id, offset?, limit?}`, `ai_knowledge_search {query, sourceIds?}`.
+
+`ai_knowledge_import {path, onDuplicate?}`, `ai_knowledge_replace {id, path}` and `ai_knowledge_reindex {id}` return `{opId, sourceId, revisionId}`. Replacing with identical content returns `{unchanged: true}`. `ai_knowledge_delete {id, confirmName}` returns `{ok: true, draftsUpdated}`. `ai_op_cancel` also cancels imports.
+
+Progress arrives as `ai_knowledge` events: `{opId, sourceId, revisionId, phase, chunksDone?, chunksTotal?, error?}`, with `phase` one of `queued`, `extracting`, `chunking`, `indexing`, `ready`, `failed`, `cancelled`, `deleted`. A failed or cancelled update leaves the previous revision in use.
+
+Error codes include `duplicate`, `unsupported_format`, `extraction_failed`, `encrypted_pdf`, `no_text`, `content_too_large`, `extraction_timeout`, `queue_full` and `source_unavailable`.
+
+An assistant draft selects sources with `knowledgeSourceIds` and sets `grounding: "off" | "sources_only"`. A chat or test run adds `retrieval` to its events, once before the reply and again on the final event:
+
+`{mode, evidence: "none" | "weak" | "matched", passages, omittedPassages, invalidCitations, unavailableSources}`. A passage has source name, revision number, location, excerpt and `cited`. Saved passages also report `stale` and `deleted`. `ai_conversation` returns the same object on each reply.
+
+`evidence` measures how many distinct question words were found. It is not confidence or proof that the answer is right. With `sources_only` and no evidence, the server does not call the model and returns the configured handoff or fallback. With evidence, the model can still answer wrongly.
 
 ## Pull and benchmark
 

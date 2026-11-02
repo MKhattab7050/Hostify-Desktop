@@ -1,8 +1,10 @@
 ﻿import { Button, Notice } from '../components/ui';
 import { call } from './api';
+import { engineNotice } from './errors';
 import { Head, Resource, primary } from './components/shared';
 import { Assistants } from './pages/Assistants';
 import { Chat } from './pages/Chat';
+import { Knowledge } from './pages/Knowledge';
 import { Later } from './pages/Later';
 import { Models } from './pages/Models';
 import { Overview } from './pages/Overview';
@@ -27,8 +29,8 @@ export function Studio() {
     <div className={`ai-workspace mx-auto max-w-[1080px] ${page === 'chat' ? 'ai-workspace-chat' : ''}`}>
       {!settings && meta.settings?.error && (
         <Resource name="settings">
-          <Notice tone="bad" title="AI Studio settings unavailable">
-            Check the engine connection and try again.
+          <Notice tone="bad" title={engineNotice(meta.settings.error).title}>
+            {engineNotice(meta.settings.error).body}
           </Notice>
         </Resource>
       )}
@@ -36,6 +38,7 @@ export function Studio() {
         : page === 'models' ? <Models />
           : page === 'chat' ? <Chat />
             : page === 'assistants' ? <Assistants />
+            : page === 'knowledge' ? <Knowledge />
             : page === 'settings' ? <SettingsPage />
               : <Later page={page} />}
     </div>

@@ -194,6 +194,12 @@ unsafe extern "system" fn console_handler(event: u32) -> i32 {
 }
 pub fn main_entry() -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).map(String::as_str) == Some("ai-extract-pdf") {
+        let (Some(input), Some(output)) = (args.get(2), args.get(3)) else {
+            return Err(anyhow!("ai-extract-pdf needs an input and an output path"));
+        };
+        return crate::ai_knowledge::extract_pdf_child(input, output);
+    }
     if let Some(i) = args.iter().position(|a| a == "--owner-sid") {
         crate::windows::set_owner(
             args.get(i + 1)

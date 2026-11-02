@@ -13,6 +13,18 @@ export function chatError(code: string): string {
         invalid_input: 'The input is invalid. Check it and try again.',
         not_found: 'The requested item was not found. Refresh and try again.',
         disabled: 'AI Studio is disabled. Enable it in settings.',
+        engine_outdated: 'The running Hostify engine does not support this AI feature. Closing the window or tray app does not stop the engine. Install the current Hostify build during a maintenance window; replacing the engine interrupts hosting. If the problem remains, check whether an older engine is running from another installation or build folder.',
+        unsupported_format: 'This file type is not supported. Use a .txt, .md or text-based .pdf file.',
+        file_too_large: 'This file is larger than the 25 MB limit.',
+        too_many_pages: 'This PDF has more than the 2,000 page limit.',
+        content_too_large: 'This document has more text than the limit allows. Split it into smaller files.',
+        extraction_failed: 'The text could not be read from this file. Check that it is valid, then try again.',
+        extraction_timeout: 'Reading this file took too long and was stopped. Try a smaller file.',
+        no_text: 'No usable text was found. Scanned PDFs need OCR, which is not supported.',
+        encrypted_pdf: 'This PDF is encrypted. Save a copy without a password, then import that.',
+        duplicate: 'This document is already in your knowledge sources.',
+        unsafe_path: 'This file cannot be imported from its location. Copy it to a regular folder and try again.',
+        source_unavailable: 'A selected source is unavailable. Remove it from the assistant or finish importing it.',
         internal: 'The request failed. Check Ollama and try again.',
     };
     return messages[code] ?? 'The request failed. Check Ollama and try again.';
@@ -23,4 +35,28 @@ export function errorText(error: unknown): string {
     if (error && typeof error === 'object' && 'message' in error)
         return String(error.message);
     return 'Something went wrong.';
+}
+/** The code of a structured engine error, if the value has one. */
+export function errorCode(error: unknown): string | undefined {
+    if (error && typeof error === 'object' && 'code' in error)
+        return String(error.code);
+    return undefined;
+}
+/** Text for a failed AI request: known codes get next steps, anything else keeps its own message. */
+export function requestErrorText(error: unknown): string {
+    const code = errorCode(error);
+    if (code && code !== 'internal' && KNOWN_CODES.has(code))
+        return chatError(code);
+    return errorText(error);
+}
+const KNOWN_CODES = new Set([
+    'runtime_offline', 'model_missing', 'insufficient_memory', 'queue_full', 'context_overflow', 'input_too_large',
+    'timeout', 'interrupted', 'cancelled', 'disabled', 'engine_outdated',
+]);
+const OUTDATED_TEXT = chatError('engine_outdated');
+/** Recovery text for the settings notice. Generic retry advice would mislead when the engine is too old. */
+export function engineNotice(error: string | undefined): { title: string; body: string } {
+    if (error === OUTDATED_TEXT || error?.startsWith('The running Hostify engine does not support'))
+        return { title: 'This engine needs an update', body: OUTDATED_TEXT };
+    return { title: 'AI Studio settings unavailable', body: 'Check the engine connection and try again.' };
 }

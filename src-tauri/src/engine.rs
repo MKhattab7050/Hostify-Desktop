@@ -30,6 +30,7 @@ fn is_forwarded_event(event: &str) -> bool {
             | "ai_chat"
             | "ai_op"
             | "ai_eval"
+            | "ai_knowledge"
     )
 }
 
@@ -255,7 +256,7 @@ mod tests {
 
     #[test]
     fn ai_events_reach_the_ui() {
-        for event in ["ai_chat", "ai_op", "ai_eval"] {
+        for event in ["ai_chat", "ai_op", "ai_eval", "ai_knowledge"] {
             assert!(is_forwarded_event(event), "{event} is not forwarded");
         }
     }

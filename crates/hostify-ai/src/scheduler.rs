@@ -175,9 +175,17 @@ pub async fn chat<R: RuntimeAdapter>(
         cancel,
         callback,
         None,
+        None,
     )
     .await
     .map(|_| ())
+}
+
+/// Prepared knowledge for one reply: the prompt passages and the marker nonce.
+pub struct KnowledgeContext {
+    pub passages: Vec<Value>,
+    pub nonce: String,
+    pub tokens: usize,
 }
 
 #[allow(clippy::too_many_arguments, clippy::unnecessary_mut_passed, clippy::needless_borrow, clippy::explicit_auto_deref)]
@@ -194,10 +202,17 @@ pub async fn chat_with_assistant<R: RuntimeAdapter>(
     cancel: &CancellationToken,
     callback: &mut (dyn FnMut(&str) + Send),
     config: Option<&crate::assistant::AssistantConfig>,
+    knowledge: Option<&KnowledgeContext>,
 ) -> Result<Option<crate::assistant::ChatResult>, RuntimeError> {
     let effective = config.map(|c| c.effective_settings(settings));
     let request_settings = effective.as_ref().unwrap_or(settings);
-    let reserved = config.map_or(0, |c| c.prompt_chars());
+    let rule_chars = match (config, knowledge) {
+        (Some(c), Some(_)) => crate::assistant::knowledge_rules(c).chars().count(),
+        _ => 0,
+    };
+    let reserved = config.map_or(0, |c| c.prompt_chars())
+        + rule_chars
+        + knowledge.map_or(0, |k| k.tokens);
     check_input_reserved(content, request_settings, reserved)?;
     let conversation = db
         .get_conversation(user_id, conversation_id)
@@ -220,7 +235,9 @@ pub async fn chat_with_assistant<R: RuntimeAdapter>(
         request_settings,
         reserved,
     );
-    let selected = if let Some(c) = config {
+    let selected = if let (Some(c), Some(k)) = (config, knowledge) {
+        crate::assistant::assemble_knowledge_prompt(c, &selected, &k.passages, &k.nonce)
+    } else if let Some(c) = config {
         crate::assistant::assemble_prompt(c, &selected)
     } else {
         selected
@@ -401,6 +418,7 @@ mod tests {
                 &CancellationToken::new(),
                 &mut |_| {},
                 Some(&config),
+                None,
             )
             .await;
             assert_eq!(overflow.unwrap_err().code, "context_overflow");
@@ -419,6 +437,7 @@ mod tests {
                 &CancellationToken::new(),
                 &mut |s| emitted.push_str(s),
                 Some(&config),
+                None,
             )
             .await;
             let message = db
@@ -490,6 +509,7 @@ mod tests {
                 created_at: String::new(),
                 status: status.into(),
                 usage: None,
+                retrieval: None,
             };
         let messages = vec![
             message("1", "user", "old history", "complete"),

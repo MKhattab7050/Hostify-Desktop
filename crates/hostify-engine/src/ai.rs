@@ -12,23 +12,24 @@ use std::{
     time::Duration,
 };
 
-fn error(code: &str, message: impl ToString) -> anyhow::Error {
+pub(crate) fn error(code: &str, message: impl ToString) -> anyhow::Error {
     anyhow!(json!({"code":code,"message":message.to_string()}).to_string())
 }
-fn db_error(e: hostify_ai::Error) -> anyhow::Error {
+pub(crate) fn db_error(e: hostify_ai::Error) -> anyhow::Error {
     let code = match e {
         hostify_ai::Error::InvalidInput | hostify_ai::Error::InvalidUrl => "invalid_input",
+        hostify_ai::Error::SourceUnavailable => "source_unavailable",
         _ => "internal",
     };
     error(code, e)
 }
-fn required<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
+pub(crate) fn required<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
     p.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| error("invalid_input", format!("{key} is required")))
 }
-fn optional<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>> {
+pub(crate) fn optional<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
@@ -62,10 +63,90 @@ mod model_name_tests {
     }
 }
 
+fn internal_runtime(message: impl ToString) -> hostify_ai::runtime::RuntimeError {
+    hostify_ai::runtime::RuntimeError {
+        code: "internal",
+        message: message.to_string(),
+    }
+}
+
+/// Reserved characters and prompt passages for a retrieval result.
+fn knowledge_context(retrieval: &Value) -> hostify_ai::scheduler::KnowledgeContext {
+    let passages = retrieval["passages"].as_array().cloned().unwrap_or_default();
+    let tokens = passages
+        .iter()
+        .map(|p| hostify_ai::knowledge::estimate_tokens(p["excerpt"].as_str().unwrap_or("")) + 40)
+        .sum::<usize>()
+        + 60;
+    hostify_ai::scheduler::KnowledgeContext {
+        passages,
+        nonce: uuid::Uuid::new_v4().simple().to_string(),
+        tokens,
+    }
+}
+
+fn retrieve_with(
+    db: &AiDatabase,
+    settings: &AiSettings,
+    config: &hostify_ai::assistant::AssistantConfig,
+    question: &str,
+) -> std::result::Result<Value, hostify_ai::Error> {
+    let effective = config.effective_settings(settings);
+    let reserved = config.prompt_chars()
+        + hostify_ai::assistant::knowledge_rules(config).chars().count();
+    hostify_ai::knowledge::retrieve_for_prompt(
+        db,
+        "owner",
+        &config.knowledge_source_ids,
+        question,
+        hostify_ai::knowledge::passage_budget(
+            effective.num_ctx,
+            effective.max_output_tokens,
+            reserved,
+            question,
+        ),
+    )
+}
+
+fn answers_without_model(
+    config: &hostify_ai::assistant::AssistantConfig,
+    retrieval: &Value,
+) -> bool {
+    config.grounding == hostify_ai::assistant::Grounding::SourcesOnly
+        && retrieval["evidence"] == "none"
+}
+
+/// Retrieval for a run that saves nothing. None when the assistant has no sources.
+async fn retrieve_transient(
+    root: &std::path::Path,
+    settings: &AiSettings,
+    config: &hostify_ai::assistant::AssistantConfig,
+    question: &str,
+) -> std::result::Result<Option<Value>, hostify_ai::runtime::RuntimeError> {
+    if config.knowledge_source_ids.is_empty() {
+        return Ok(None);
+    }
+    let (root, settings, config, question) = (
+        root.to_path_buf(),
+        settings.clone(),
+        config.clone(),
+        question.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let db = AiDatabase::open_existing(&root).map_err(internal_runtime)?;
+        retrieve_with(&db, &settings, &config, &question)
+            .map(Some)
+            .map_err(internal_runtime)
+    })
+    .await
+    .map_err(internal_runtime)?
+}
+
 async fn run_transient<F>(
     settings: &AiSettings,
     config: &hostify_ai::assistant::AssistantConfig,
     messages: Vec<Value>,
+    retrieval: Option<&mut Value>,
     scheduler: &Scheduler,
     cancel: &tokio_util::sync::CancellationToken,
     mut emit: F,
@@ -76,7 +157,32 @@ async fn run_transient<F>(
 where
     F: FnMut(&str) + Send,
 {
+    if let Some(found) = retrieval.as_deref()
+        && answers_without_model(config, found)
+    {
+        let (text, parsed) = hostify_ai::assistant::no_evidence_reply(config);
+        emit(&text);
+        return Ok((text, parsed, None));
+    }
     let effective = config.effective_settings(settings);
+    let prompt = match retrieval.as_deref() {
+        Some(found) => {
+            let context = knowledge_context(found);
+            let budget = (effective.num_ctx as usize)
+                .saturating_sub(effective.max_output_tokens as usize)
+                .saturating_sub(config.prompt_chars())
+                .saturating_sub(hostify_ai::assistant::knowledge_rules(config).chars().count())
+                .saturating_sub(context.tokens);
+            let messages = hostify_ai::scheduler::trim_messages(&messages, budget);
+            hostify_ai::assistant::assemble_knowledge_prompt(
+                config,
+                &messages,
+                &context.passages,
+                &context.nonce,
+            )
+        }
+        None => hostify_ai::assistant::assemble_prompt(config, &messages),
+    };
     let adapter = OllamaAdapter::new(
         &settings.base_url,
         Duration::from_secs(u64::from(settings.request_timeout_sec)),
@@ -85,7 +191,7 @@ where
         code: "internal",
         message: e.to_string(),
     })?;
-    let request = json!({"model":config.model,"messages":hostify_ai::assistant::assemble_prompt(config, &messages),
+    let request = json!({"model":config.model,"messages":prompt,
         "options":{"temperature":config.params.temperature,"top_p":config.params.top_p,
         "num_predict":effective.max_output_tokens,"num_ctx":effective.num_ctx},"keep_alive":settings.keep_alive});
     let _permit = scheduler.acquire(cancel).await?;
@@ -124,16 +230,20 @@ where
     if let Some(delta) = delta {
         emit(&delta);
     }
+    if let Some(found) = retrieval {
+        hostify_ai::assistant::apply_citations(&output, found);
+    }
     Ok((output, parsed, usage))
 }
 
 pub struct AiService {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     db: tokio::sync::OnceCell<Arc<Mutex<AiDatabase>>>,
     scheduler: Mutex<Option<(u32, u32, Arc<Scheduler>)>>,
-    store: Arc<crate::state::Store>,
+    pub(crate) store: Arc<crate::state::Store>,
     operations: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
     pulls: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
+    pub(crate) knowledge: crate::ai_knowledge::KnowledgeOps,
 }
 impl AiService {
     pub fn new(store: Arc<crate::state::Store>) -> Self {
@@ -145,6 +255,7 @@ impl AiService {
             store,
             operations: Arc::new(Mutex::new(HashMap::new())),
             pulls: Arc::new(Mutex::new(HashMap::new())),
+            knowledge: crate::ai_knowledge::KnowledgeOps::new(),
         }
     }
     async fn database(&self) -> Result<Arc<Mutex<AiDatabase>>> {
@@ -152,9 +263,9 @@ impl AiService {
         self.db
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || {
-                    AiDatabase::open(&root)
-                        .map(|db| Arc::new(Mutex::new(db)))
-                        .map_err(db_error)
+                    let db = AiDatabase::open(&root).map_err(db_error)?;
+                    hostify_ai::knowledge::sweep_orphans(&root, &db, "owner");
+                    Ok(Arc::new(Mutex::new(db)))
                 })
                 .await
                 .map_err(|e| error("internal", e))?
@@ -162,7 +273,7 @@ impl AiService {
             .await
             .cloned()
     }
-    async fn work<F>(&self, f: F) -> Result<Value>
+    pub(crate) async fn work<F>(&self, f: F) -> Result<Value>
     where
         F: FnOnce(&AiDatabase) -> Result<Value> + Send + 'static,
     {
@@ -321,6 +432,7 @@ impl AiService {
                     last = std::time::Instant::now();
                 }
             };
+            let mut retrieval: Option<Value> = None;
             let result = (|| -> std::result::Result<Option<hostify_ai::assistant::ChatResult>, hostify_ai::runtime::RuntimeError> {
                 let mut db = AiDatabase::open_existing(&root).map_err(|e| {
                     hostify_ai::runtime::RuntimeError {
@@ -328,6 +440,20 @@ impl AiService {
                         message: e.to_string(),
                     }
                 })?;
+                let mut knowledge = None;
+                if let Some((_, config)) = selected.as_ref().filter(|(_, c)| !c.knowledge_source_ids.is_empty()) {
+                    let found = retrieve_with(&db, &settings, config, &content).map_err(internal_runtime)?;
+                    store.emit("ai_chat", json!({"opId":task_op,"conversationId":task_cid,"messageId":task_aid,"retrieval":found}));
+                    if answers_without_model(config, &found) {
+                        let (text, parsed) = hostify_ai::assistant::no_evidence_reply(config);
+                        callback(&text);
+                        db.update_message("owner", &task_aid, &text, "complete", None).map_err(internal_runtime)?;
+                        retrieval = Some(found);
+                        return Ok(Some(parsed));
+                    }
+                    knowledge = Some(knowledge_context(&found));
+                    retrieval = Some(found);
+                }
                 let adapter = OllamaAdapter::new(
                     &settings.base_url,
                     Duration::from_secs(u64::from(settings.request_timeout_sec)),
@@ -349,6 +475,7 @@ impl AiService {
                     &cancel,
                     &mut callback,
                     selected.as_ref().map(|(_, c)| c),
+                    knowledge.as_ref(),
                 ))
             })();
             drop(callback);
@@ -375,6 +502,11 @@ impl AiService {
                                 usage.as_ref(),
                             );
                         }
+                        // Saved for stopped and failed replies too, so they can still show their evidence.
+                        if let Some(found) = retrieval.as_mut() {
+                            hostify_ai::assistant::apply_citations(&message.content, found);
+                            let _ = db.knowledge_save_references("owner", &task_aid, found);
+                        }
                     }
                 }
             }
@@ -392,6 +524,9 @@ impl AiService {
             }
             if let Some(usage) = usage {
                 event["usage"] = usage;
+            }
+            if let Some(found) = retrieval {
+                event["retrieval"] = found;
             }
             store.emit("ai_chat", event);
         });
@@ -517,12 +652,27 @@ impl AiService {
         let task_id = op_id.clone();
         let store = self.store.clone();
         let ops = self.operations.clone();
+        let root = self.root.clone();
+        let question = messages.last().and_then(|m| m["content"].as_str()).unwrap_or("").to_owned();
         tokio::spawn(async move {
-            let result = run_transient(&settings, &config, messages, &scheduler, &cancel, |delta| {
-                store.emit("ai_chat", json!({"opId":task_id,"conversationId":null,"messageId":null,"delta":delta}));
-            }).await;
+            let mut retrieval = None;
+            let result = match retrieve_transient(&root, &settings, &config, &question).await {
+                Ok(found) => {
+                    retrieval = found;
+                    if let Some(found) = &retrieval {
+                        store.emit("ai_chat", json!({"opId":task_id,"conversationId":null,"messageId":null,"retrieval":found}));
+                    }
+                    run_transient(&settings, &config, messages, retrieval.as_mut(), &scheduler, &cancel, |delta| {
+                        store.emit("ai_chat", json!({"opId":task_id,"conversationId":null,"messageId":null,"delta":delta}));
+                    }).await
+                }
+                Err(e) => Err(e),
+            };
             let mut event =
                 json!({"opId":task_id,"conversationId":null,"messageId":null,"done":true});
+            if let Some(found) = retrieval {
+                event["retrieval"] = found;
+            }
             match result {
                 Ok((_, parsed, usage)) => {
                     event["status"] = json!("complete");
@@ -570,6 +720,7 @@ impl AiService {
         let task_id = op_id.clone();
         let store = self.store.clone();
         let ops = self.operations.clone();
+        let root = self.root.clone();
         tokio::spawn(async move {
             let mut results = Vec::new();
             let mut failure = None;
@@ -592,7 +743,14 @@ impl AiService {
                     json!({"caseId":case["id"],"passed":false,"checks":[{"name":"input","passed":false,"detail":e.message}],"output":""})
                 } else {
                     let history = vec![json!({"role":"user","content":input})];
-                    match run_transient(&settings, &config, history, &scheduler, &cancel, |_| {})
+                    let mut retrieval = match retrieve_transient(&root, &settings, &config, input).await {
+                        Ok(found) => found,
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
+                    };
+                    match run_transient(&settings, &config, history, retrieval.as_mut(), &scheduler, &cancel, |_| {})
                         .await
                     {
                         Ok((output, parsed, _)) => {
@@ -610,7 +768,11 @@ impl AiService {
                                     }
                                 }
                             }
-                            json!({"caseId":case["id"],"passed":checks.iter().all(|c| c["passed"] == true),"checks":checks,"output":output})
+                            let mut result = json!({"caseId":case["id"],"passed":checks.iter().all(|c| c["passed"] == true),"checks":checks,"output":output});
+                            if let Some(found) = retrieval {
+                                result["retrieval"] = found;
+                            }
+                            result
                         }
                         Err(e) => {
                             failure = Some(e);
@@ -780,6 +942,14 @@ impl AiService {
     }
     pub async fn dispatch(&self, method: &str, p: Value) -> Result<Value> {
         const METHODS: &[&str] = &[
+            "ai_knowledge_sources",
+            "ai_knowledge_source",
+            "ai_knowledge_import",
+            "ai_knowledge_replace",
+            "ai_knowledge_reindex",
+            "ai_knowledge_delete",
+            "ai_knowledge_preview",
+            "ai_knowledge_search",
             "ai_assistants",
             "ai_assistant",
             "ai_assistant_create",
@@ -837,6 +1007,9 @@ impl AiService {
         }
         if !settings.enabled && method != "ai_status" {
             return Err(error("disabled", "AI is disabled"));
+        }
+        if method.starts_with("ai_knowledge_") {
+            return self.knowledge_dispatch(method, p).await;
         }
         if method == "ai_assistant_publish" {
             let user = "owner";
@@ -913,7 +1086,8 @@ impl AiService {
                     token.cancel();
                     true
                 });
-                Ok(json!({"cancelled":cancelled || cancelled_op}))
+                let cancelled_knowledge = self.knowledge.cancel(id);
+                Ok(json!({"cancelled":cancelled || cancelled_op || cancelled_knowledge}))
             }
             "ai_chat_stop" => {
                 let id = required(&p, "opId")?;

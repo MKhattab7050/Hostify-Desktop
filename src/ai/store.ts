@@ -1,6 +1,6 @@
 ﻿import { create } from 'zustand';
 import { call, onAiChat, onAiOp } from './api';
-import { errorText } from './errors';
+import { errorText, requestErrorText } from './errors';
 import type { Settings, Status, Hardware, CatalogModel, Models, Conversation, ConversationSummary, Op } from './types';
 export type Page = 'overview' | 'chat' | 'models' | 'assistants' | 'knowledge' | 'api' | 'remote' | 'activity' | 'settings';
 type Resource = 'settings' | 'status' | 'hardware' | 'catalog' | 'models' | 'conversations';
@@ -24,7 +24,10 @@ type State = {
     chatOp?: string;
     doneChatOps: string[];
     startChat: (opId: string) => void;
+    /** Code from a failed reply. Pass it through chatError() to display it. */
     chatError?: string;
+    /** Display text for a conversation that could not be opened. */
+    openError?: string;
     booted: boolean;
     setWorkspace: (workspace: 'hosting' | 'ai') => void;
     go: (page: Page) => void;
@@ -71,10 +74,10 @@ export const useAi = create<State>((set, get) => ({
     open: async (id) => {
         try {
             const conversation = await call<Conversation>('ai_conversation', { id });
-            set({ conversation });
+            set({ conversation, openError: undefined });
         }
         catch (error) {
-            set({ chatError: errorText(error) });
+            set({ openError: requestErrorText(error) });
         }
     },
     boot: async () => {
@@ -94,7 +97,7 @@ export const useAi = create<State>((set, get) => ({
                     conversation = {
                         ...conversation,
                         messages: conversation.messages.map((message) => message.id === event.messageId
-                            ? { ...message, content: message.content + (event.delta ?? ''), status: event.status ?? message.status, usage: event.usage ?? message.usage }
+                            ? { ...message, content: message.content + (event.delta ?? ''), status: event.status ?? message.status, usage: event.usage ?? message.usage, retrieval: event.retrieval ?? message.retrieval }
                             : message),
                     };
                 }

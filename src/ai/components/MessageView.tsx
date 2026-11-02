@@ -2,6 +2,7 @@ import type { RefObject } from 'react';
 import { Copy, RefreshCw } from 'lucide-react';
 import { SafeMarkdown } from '../markdown';
 import { useAi } from '../store';
+import { References } from './References';
 
 type Props = {
   messageList: RefObject<HTMLDivElement | null>;
@@ -54,6 +55,12 @@ export function MessageView({ messageList, conversation, chatOp, send }: Props) 
             <div dir="auto">
               <SafeMarkdown text={m.content}/>
             </div>
+            {m.retrieval && (
+              <References
+                retrieval={m.retrieval}
+                generating={!!chatOp && m.id === conversation.messages[conversation.messages.length - 1]?.id}
+              />
+            )}
           </div>
         ))}
       </div>

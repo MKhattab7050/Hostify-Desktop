@@ -17,6 +17,8 @@ import {
   subscribe,
 } from '../api';
 import { resultLabel, testHistory, validateDraft } from '../assistants';
+import { KnowledgePicker } from '../components/KnowledgePicker';
+import { References } from '../components/References';
 import { Head, primary } from '../components/shared';
 import { useAi } from '../store';
 import type {
@@ -27,10 +29,11 @@ import type {
   AiEvalEvent,
   EvalCase,
   EvalResult,
+  RetrievalInfo,
 } from '../types';
 
 type Tab = 'setup' | 'test' | 'evaluate' | 'versions';
-type Turn = { role: 'user' | 'assistant'; content: string; result?: AssistantResult; incomplete?: boolean };
+type Turn = { role: 'user' | 'assistant'; content: string; result?: AssistantResult; incomplete?: boolean; retrieval?: RetrievalInfo };
 type RunEvent = { type: 'chat'; event: AiChatEvent } | { type: 'eval'; event: AiEvalEvent };
 
 const templates = [
@@ -91,7 +94,7 @@ export function Assistants() {
         setTurns(previous =>
           previous.map((turn, index) =>
             index === previous.length - 1 && turn.role === 'assistant'
-              ? { ...turn, content: turn.content + (chat.delta ?? ''), result: chat.result ?? turn.result }
+              ? { ...turn, content: turn.content + (chat.delta ?? ''), result: chat.result ?? turn.result, retrieval: chat.retrieval ?? turn.retrieval }
               : turn,
           ),
         );
@@ -557,10 +560,7 @@ export function Assistants() {
                 />
               </div>
             )}
-            <div>
-              <strong className="text-sm">Knowledge sources</strong>
-              <p className="text-sm text-ink2">Available after Knowledge is set up</p>
-            </div>
+            <KnowledgePicker draft={item.draft} change={change} />
             <details>
               <summary className="cursor-pointer font-medium">Advanced</summary>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -612,6 +612,7 @@ export function Assistants() {
                     {turn.result.handoff?.summary && <p className="text-sm">Summary: {turn.result.handoff.summary}</p>}
                   </div>
                 )}
+                {turn.retrieval && <References retrieval={turn.retrieval} generating={running && index === turns.length - 1} />}
               </Card>
             ))}
             <label className="grid gap-1 text-sm">
