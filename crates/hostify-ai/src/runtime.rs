@@ -28,6 +28,12 @@ fn classify(message: &str, status: Option<reqwest::StatusCode>) -> RuntimeError 
         "model_missing"
     } else if lower.contains("memory") || lower.contains("out of memory") {
         "insufficient_memory"
+    } else if lower.contains("failed to load")
+        || lower.contains("unable to load")
+        || lower.contains("runner process")
+        || lower.contains("does not support chat")
+    {
+        "model_load_failed"
     } else {
         "internal"
     };
@@ -172,6 +178,57 @@ impl OllamaAdapter {
             return Err(error("internal", "Incomplete runtime stream"));
         }
         Ok(())
+    }
+}
+impl OllamaAdapter {
+    /// Streams a local file to Ollama's blob store. The file itself is only read.
+    pub async fn push_blob(
+        &self,
+        path: &std::path::Path,
+        digest: &str,
+        cancel: &CancellationToken,
+    ) -> RuntimeResult<()> {
+        let url = self
+            .base
+            .join(&format!("api/blobs/{digest}"))
+            .map_err(|e| error("internal", e.to_string()))?;
+        let exists = self.client.head(url.clone()).send().await.map_err(transport)?;
+        if exists.status().is_success() {
+            return Ok(());
+        }
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| error("extraction_failed", "The model file could not be read"))?;
+        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+        let send = self.client.post(url).body(body).send();
+        let response = tokio::select! {
+            _ = cancel.cancelled() => return Err(error("cancelled", "Cancelled")),
+            response = send => response.map_err(transport)?,
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.map_err(transport)?;
+            return Err(classify(&text, Some(status)));
+        }
+        Ok(())
+    }
+    /// Creates a named model from a blob already in Ollama's store.
+    pub async fn create_from_blob(
+        &self,
+        name: &str,
+        file_name: &str,
+        digest: &str,
+        cancel: &CancellationToken,
+        callback: &mut (dyn FnMut(Value) + Send),
+    ) -> RuntimeResult<()> {
+        self.stream(
+            "api/create",
+            json!({"model":name,"files":{file_name:digest},"stream":true}),
+            cancel,
+            callback,
+            false,
+        )
+        .await
     }
 }
 #[derive(Default)]

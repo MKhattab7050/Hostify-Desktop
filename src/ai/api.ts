@@ -81,6 +81,26 @@ export const aiKnowledgePreview = (id: string, offset = 0, limit = 20) => call<{
 export const aiKnowledgeSearch = (query: string, sourceIds?: string[]) => call<Pick<import('./types').RetrievalInfo, 'mode' | 'evidence' | 'passages'>>('ai_knowledge_search', { query, sourceIds });
 export const onAiKnowledge = (cb: (event: import('./types').KnowledgeEvent) => void) => subscribe('ai_knowledge', cb);
 
+/** Native file picker in the app; a fixed sample path in the browser preview. */
+export async function pickModelFile(): Promise<string | null> {
+    if (!isTauri)
+        return (window as unknown as { __hostifyMockPath?: string }).__hostifyMockPath ?? 'D:\\Models\\sample-model.Q4_K_M.gguf';
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke<string | null>('pick_path', { kind: 'gguf' });
+}
+export const aiModelInspect = (name: string) => call<import('./types').ModelInfo>('ai_model_inspect', { name });
+export const aiModelSearch = (query: string) => call<import('./types').ModelInfo[]>('ai_model_search', { query });
+export const aiModelImport = (path: string, name: string) => call<{ opId: string }>('ai_model_import', { path, name });
+
+export const aiGatewayStatus = () => call<import('./types').GatewayStatus>('ai_gateway_status');
+export const aiGatewayConfigure = (config: import('./types').GatewayConfig) => call<import('./types').GatewayStatus>('ai_gateway_configure', { ...config });
+export const aiApiKeys = () => call<import('./types').ApiKey[]>('ai_api_keys');
+export const aiApiKeyCreate = (input: import('./types').ApiKeyInput) => call<{ key: import('./types').ApiKey; secret: string }>('ai_api_key_create', { ...input });
+export const aiApiKeyRevoke = (id: string) => call<import('./types').ApiKey>('ai_api_key_revoke', { id });
+export const aiApiKeyRotate = (id: string, graceSeconds?: number) => call<{ key: import('./types').ApiKey; secret: string }>('ai_api_key_rotate', { id, graceSeconds });
+export const aiApiUsage = (days = 30) => call<import('./types').ApiUsageRow[]>('ai_api_usage', { days });
+export const aiEvalRuns = (assistantId: string) => call<import('./types').EvalRun[]>('ai_eval_runs', { assistantId });
+
 export const aiAssistants = () => call<import('./types').Assistant[]>('ai_assistants');
 export const aiAssistant = (id: string) => call<import('./types').Assistant>('ai_assistant', { id });
 export const aiAssistantCreate = (name: string, description?: string, template?: string) => call<import('./types').Assistant>('ai_assistant_create', { name, description, template });
@@ -93,4 +113,4 @@ export const aiAssistantTest = (id: string, target: 'draft' | number, messages: 
 export const aiEvalCases = (assistantId: string) => call<import('./types').EvalCase[]>('ai_eval_cases', { assistantId });
 export const aiEvalCaseUpsert = (assistantId: string, testCase: Partial<import('./types').EvalCase>) => call<import('./types').EvalCase>('ai_eval_case_upsert', { assistantId, case: testCase });
 export const aiEvalCaseDelete = (assistantId: string, id: string) => call<{ ok: boolean }>('ai_eval_case_delete', { assistantId, id });
-export const aiEvalRun = (assistantId: string, target: 'draft' | number) => call<{ opId: string }>('ai_eval_run', { assistantId, target });
+export const aiEvalRun = (assistantId: string, target: 'draft' | number, model?: string) => call<{ opId: string }>('ai_eval_run', { assistantId, target, model });

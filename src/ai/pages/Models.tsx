@@ -1,7 +1,8 @@
 import { ModelRow } from '../components/ModelRow';
 import { DownloadConfirm } from '../components/DownloadConfirm';
+import { ModelFinder } from '../components/ModelFinder';
 import { useState } from 'react';
-import { Button, Card, Notice, SectionTitle } from '../../components/ui';
+import { Button, Card, Notice, SectionTitle, Select } from '../../components/ui';
 import { call, errorText } from '../api';
 import { useAi } from '../store';
 import { Head, Resource, bytes, primary } from '../components/shared';
@@ -13,6 +14,8 @@ export function Models() {
     size?: number;
   }>();
   const [err, setErr] = useState('');
+  const [capability, setCapability] = useState('all');
+  const installed = models?.installed.filter(m => capability === 'all' || m.capabilities?.declared?.includes(capability));
   const run = async (cmd: string, args: Record<string, unknown>) => {
     setErr('');
     try {
@@ -40,10 +43,18 @@ export function Models() {
       <p className="mb-4 text-sm text-ink2">
         Download size, disk use and estimated memory are different. Estimates are conservative and unverified.
       </p>
-      <SectionTitle title="Installed"/>
+      <SectionTitle title="Installed">
+        <Select label="Capability" value={capability} onChange={event => setCapability(event.target.value)}>
+          <option value="all">Any</option>
+          <option value="completion">Chat</option>
+          <option value="embedding">Embeddings</option>
+          <option value="vision">Vision</option>
+          <option value="tools">Tools</option>
+        </Select>
+      </SectionTitle>
       <Resource name="models">
         <Card className="mb-6 p-4">
-          {models?.installed.length ? models.installed.map(m => (
+          {models && installed?.length ? installed.map(m => (
             <ModelRow
               key={m.name}
               m={m}
@@ -52,10 +63,11 @@ export function Models() {
               setConfirm={setConfirm}
               refresh={refresh}
             />
-          )) : <p className="text-ink2">No models installed yet.</p>}
+          )) : <p className="text-ink2">{models?.installed.length ? 'No installed model declares this capability.' : 'No models installed yet.'}</p>}
         </Card>
       </Resource>
-      <SectionTitle title="Catalog"/>
+      <ModelFinder />
+      <SectionTitle title="Recommended"/>
       <Resource name="catalog">
         <div className="grid gap-3">
           {catalog?.map(m => {

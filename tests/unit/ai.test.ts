@@ -27,3 +27,23 @@ test('a completed chat cannot be marked active after its done event', async () =
   useAi.getState().startChat(run.opId);
   assert.equal(useAi.getState().chatOp, undefined);
 });
+
+test('integration examples use real routes and never hold a key', async () => {
+  const { buildExample } = await import('../../src/ai/gatewayExamples.ts');
+  for (const language of ['curl', 'javascript', 'python'] as const) {
+    const text = buildExample(language, 'http://127.0.0.1:18434', 'assistant-1');
+    assert.match(text, /http:\/\/127\.0\.0\.1:18434/);
+    assert.match(text, /\/v1\/conversations/);
+    assert.match(text, /HOSTIFY_API_KEY/);
+    assert.doesNotMatch(text, /hfy_|api_key=|\/api\/|\?key=/);
+  }
+});
+
+test('error messages cover gateway and model codes', async () => {
+  const { requestErrorText } = await import('../../src/ai/errors.ts');
+  for (const code of ['port_in_use', 'invalid_model_name', 'model_not_found', 'source_invalid_response', 'insufficient_disk', 'model_incompatible', 'model_load_failed']) {
+    const text = requestErrorText({ code, message: 'C:\\internal\\path' });
+    assert.doesNotMatch(text, /internal/, code);
+    assert.ok(text.length > 10, code);
+  }
+});

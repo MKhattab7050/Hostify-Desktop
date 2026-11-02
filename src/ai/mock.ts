@@ -1,4 +1,5 @@
 ﻿import { mockAssistant, mockPublishedSources, stopMockAssistant } from './mockAssistants';
+import { mockGateway } from './mockGateway';
 import { mockKnowledge, mockRetrieve } from './mockKnowledge';
 import catalogData from './catalog.json' with { type: 'json' };
 import type { Settings, Status, Hardware, CatalogModel, Models, Conversation, Op, ChatEvent } from './types';
@@ -36,6 +37,15 @@ export async function mock<T>(cmd: string, args: Record<string, unknown> = {}): 
     if (mode === 'offline' && !['ai_settings_get', 'ai_settings_set'].includes(cmd))
         throw { code: 'runtime_offline', message: 'Preview runtime is offline.' };
     if (cmd.startsWith('ai_knowledge_')) return structuredClone(mockKnowledge(cmd, args, emit)) as T;
+    if (cmd.startsWith('ai_gateway_') || cmd.startsWith('ai_api_') || cmd === 'ai_model_inspect' || cmd === 'ai_model_search') return structuredClone(mockGateway(cmd, args)) as T;
+    if (cmd === 'ai_model_import') {
+        const opId = crypto.randomUUID();
+        setTimeout(() => {
+            installed = [...new Set([...installed, name])];
+            emit('ai_op', { opId, kind: 'import', model: name, state: 'done' } satisfies Op);
+        }, 300);
+        return { opId } as T;
+    }
     if (cmd.startsWith('ai_assistant') || cmd.startsWith('ai_eval_')) return structuredClone(mockAssistant(cmd, args, emit, installed, settings.maxOutputTokens, settings.numCtx)) as T; 
     switch (cmd) {
         case 'ai_settings_get':
@@ -57,7 +67,7 @@ export async function mock<T>(cmd: string, args: Record<string, unknown> = {}): 
             result = catalog.map(x => ({ ...x, installed: installed.includes(x.id) }));
             break;
         case 'ai_models':
-            result = { installed: installed.map(name => ({ name, modifiedAt: now() })), loaded: loaded.map(name => ({ name })), defaultModel: settings.defaultModel } satisfies Models;
+            result = { installed: installed.map(name => ({ name, modifiedAt: now(), capabilities: { declared: name.includes('embed') ? ['embedding'] : ['completion'], tested: {} } })), loaded: loaded.map(name => ({ name })), defaultModel: settings.defaultModel } satisfies Models;
             break;
         case 'ai_model_pull': {
             const opId = crypto.randomUUID();

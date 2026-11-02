@@ -310,3 +310,73 @@ async fn live_assistant_publish_chat_test_and_eval() {
     assert_eq!(done["status"], "complete");
     assert_eq!(done["results"].as_array().unwrap().len(), 2);
 }
+
+/// The gateway over a real socket with a real model. Isolated data and an unused port, and the
+/// model already installed. The running desktop app and its engine are not touched.
+#[tokio::test]
+#[ignore = "needs a running Ollama and an installed model"]
+async fn live_gateway_customer_support() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, mut events) = setup(&dir).await;
+    let policy = "# Returns\n\nNorthwind accepts refund requests within 14 days of delivery.\n";
+    let source = import_doc(&engine, &mut events, &dir, "policy.md", policy).await;
+    let created = engine.dispatch("ai_assistant_create", json!({"name":"Support","template":"customer_support"})).await.unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let mut draft = created["draft"].clone();
+    draft["model"] = json!(model());
+    draft["language"] = json!("en");
+    draft["knowledgeSourceIds"] = json!([source]);
+    draft["grounding"] = json!("sources_only");
+    engine.dispatch("ai_assistant_update_draft", json!({"id":id,"draft":draft})).await.unwrap();
+    engine.dispatch("ai_assistant_publish", json!({"id":id})).await.unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let status = engine.dispatch("ai_gateway_configure", json!({"enabled":true,"port":port,"corsOrigins":[]})).await.unwrap();
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["ready"], true, "{status}");
+    let key = engine.dispatch("ai_api_key_create", json!({"name":"Live","assistantIds":[id]})).await.unwrap();
+    let key = key["secret"].as_str().unwrap().to_owned();
+    let post = |path: String, body: Value| {
+        let key = key.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let body = body.to_string();
+                let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                write!(socket, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                let mut out = Vec::new();
+                socket.read_to_end(&mut out).unwrap();
+                String::from_utf8_lossy(&out).into_owned()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let json_of = |text: &str| -> Value { serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap() };
+    let created = post("/v1/conversations".into(), json!({"assistantId":id,"externalId":"live"})).await;
+    let conversation = json_of(&created)["id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/conversations/{conversation}/messages");
+
+    let matched = json_of(&post(path.clone(), json!({"content":"what is the refund window"})).await);
+    println!("matched: {matched}");
+    assert_eq!(matched["status"], "complete");
+    assert_eq!(matched["evidence"], "matched");
+    assert_eq!(matched["references"][0]["sourceName"], "policy.md");
+    assert!(matched["usage"]["evalCount"].as_u64().unwrap() > 0, "a real model reports token counts");
+
+    let unknown = json_of(&post(path.clone(), json!({"content":"zebra xylophone quantum"})).await);
+    println!("unknown: {unknown}");
+    assert_eq!(unknown["evidence"], "none");
+    assert_ne!(unknown["result"]["kind"], "answer");
+
+    let stream = post(path.clone(), json!({"content":"what is the refund window","stream":true})).await;
+    println!("stream: {stream}");
+    assert!(stream.contains("event: start") && stream.contains("event: delta") && stream.contains("event: done"));
+
+    let compatible = post("/v1/chat/completions".into(), json!({"model":format!("assistant:{id}"),"messages":[{"role":"user","content":"what is the refund window"}]})).await;
+    println!("compatible: {compatible}");
+    assert!(compatible.contains("chat.completion"), "{compatible}");
+    engine.dispatch("ai_gateway_configure", json!({"enabled":false,"port":port,"corsOrigins":[]})).await.unwrap();
+}

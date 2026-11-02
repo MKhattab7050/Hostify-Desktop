@@ -246,7 +246,7 @@ export function LoadError({ what, error, onRetry }: { what: string; error: strin
 const openDialogs: object[] = [];
 const FOCUSABLE = "button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],[tabindex='0']";
 
-export function Modal({ title, onClose, children, wide, footer }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; footer?: ReactNode }) {
+export function Modal({ title, onClose, children, wide, footer, closeButton = true }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; footer?: ReactNode; closeButton?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose); close.current = onClose;
   useEffect(() => {
@@ -274,7 +274,7 @@ export function Modal({ title, onClose, children, wide, footer }: { title: strin
         className={cx("sheet-in flex max-h-[92vh] w-full flex-col rounded-[var(--radius-sheet)] border border-line bg-panel shadow-[var(--shadow-pop)]", wide ? "max-w-[740px]" : "max-w-lg")}>
         <header className="flex items-center justify-between border-b border-line px-5 py-3">
           <h2 className="truncate text-[17px] font-semibold">{title}</h2>
-          <IconButton label="Close" onClick={onClose}><X size={17} /></IconButton>
+          {closeButton && <IconButton label="Close" onClick={onClose}><X size={17} /></IconButton>}
         </header>
         <div data-modal-body className="overflow-y-auto p-5">{children}</div>
         {footer && <footer className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">{footer}</footer>}

@@ -6,6 +6,11 @@ pub struct Compatibility {
 }
 /// Estimate working memory as 1.5 times model bytes plus 128 KiB per context token.
 /// This deliberately reserves headroom; actual requirements depend on runtime and model.
+pub fn estimate_bytes(model: u64, context: u32) -> u64 {
+    model
+        .saturating_add(model / 2)
+        .saturating_add(u64::from(context).saturating_mul(128 * 1024))
+}
 pub fn compatibility(
     model_bytes: Option<u64>,
     available_bytes: Option<u64>,
@@ -17,9 +22,7 @@ pub fn compatibility(
             reasons: vec!["Model size or available memory is unknown".into()],
         };
     };
-    let estimate = model
-        .saturating_add(model / 2)
-        .saturating_add(u64::from(context).saturating_mul(128 * 1024));
+    let estimate = estimate_bytes(model, context);
     let verdict = if available >= estimate.saturating_mul(5) / 4 {
         "fits"
     } else if available >= estimate {

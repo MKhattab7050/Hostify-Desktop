@@ -60,7 +60,7 @@ Ollama is installed at `D:\Ollama` with models in `D:\Ollama\models` (user envir
 
 ## Milestone 3: private knowledge (2026-11-02)
 
-Uncommitted, not pushed, not installed. The contract is in `AI_COORDINATION.md`; the IPC is in `AI_API.md`.
+Committed as `1d51be2`. The contract is in `AI_COORDINATION.md`; the IPC is in `AI_API.md`.
 
 **Automated, deterministic and fake model (`crates/hostify-engine/tests/ai_knowledge.rs`, fictional documents, temporary data):** import, duplicate rejection, answered question with validated citations, source text kept out of the system role, no model call when there is no evidence, both conflicting passages supplied, update and stale references, cancel keeps the previous revision, delete scrubs excerpts but keeps message text, real PDF through the child process, broken and encrypted PDFs fail without stopping the engine. This proves retrieval and wiring, not answer quality.
 
@@ -112,3 +112,7 @@ Known leftovers, none blocking: dense lines remain in `src/ai/mock.ts`, `mockAss
 * Claude and Codex share implementation about evenly, at the user's request. Codex runs through the `codex:codex-rescue` plugin. Keep each task to one narrow goal with explicit tests; about 3 to 5 minutes of work has been reliable. Its report can arrive while its job is still running, so wait for the final result.
 * **Codex's shell has damaged non-ASCII text.** It wrote Arabic as literal `?` and its test then asserted the damaged text. Handle Arabic copy directly, and scan for damage after its edits. Scan for `\u{3f}` escapes as well as `???`: in M3 it stored Arabic stopwords that way, and a plain `???` scan missed them.
 * Nothing has been pushed. No DNS, tunnel or public exposure was changed.
+
+## Milestone 4 state
+
+M4 is committed on `feature/windows-audit-fixes`, not pushed and not installed. Enable the local gateway and create a scoped key in AI Studio Integrations; see [gateway examples](../examples/ai-gateway/README.md) for commands. `hosting_priority` is defined but unused by the engine; coexistence relies on the bounded scheduler and separate tasks. API conversations have no management UI or retention policy. There are no source tokens, so gated models are unsupported; Ollama library license metadata is often unknown. A real custom-tag pull and real GGUF import require user approval and have not been run. No desktop-app verification has been done since the running app must not be replaced.

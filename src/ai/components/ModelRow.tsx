@@ -10,7 +10,12 @@ type Props = {
   refresh: ReturnType<typeof useAi.getState>['refresh'];
 };
 
+const CAPABILITY: Record<string, string> = { completion: 'chat', embedding: 'embeddings', vision: 'vision', tools: 'tools', thinking: 'thinking', insert: 'insert' };
+const capabilityText = (declared?: string[] | null) =>
+  declared?.length ? declared.map(name => CAPABILITY[name] ?? name).join(', ') : 'unknown';
+
 export function ModelRow({ m, models, run, setConfirm, refresh }: Props) {
+  const chat = m.capabilities?.tested.chat;
   return (
     <div className="flex flex-wrap items-center gap-2 py-2">
       <div className="min-w-40 flex-1">
@@ -19,7 +24,19 @@ export function ModelRow({ m, models, run, setConfirm, refresh }: Props) {
           {models.loaded.some(x => x.name === m.name) ? 'Loaded' : 'Installed'} · Disk: {bytes(m.sizeBytes)}
           {models.defaultModel === m.name ? ' · Default' : ''}
         </p>
+        <p className="text-sm text-ink2">
+          Declared: {capabilityText(m.capabilities?.declared)}
+          {' · '}
+          {chat ? `Chat test ${chat.ok ? 'passed' : 'failed'}` : 'Chat not tested'}
+          {m.capabilities?.contextLength ? ` · Context ${m.capabilities.contextLength.toLocaleString()}` : ''}
+        </p>
       </div>
+      <Button
+        size="sm"
+        onClick={() => void run('ai_benchmark', { model: m.name })}
+      >
+        Test chat
+      </Button>
       <Button
         size="sm"
         onClick={() => void run(models.loaded.some(x => x.name === m.name) ? 'ai_model_unload' : 'ai_model_load',

@@ -84,6 +84,41 @@ impl Default for AiSettings {
     }
 }
 
+/// There is deliberately no address here: the gateway only ever binds to 127.0.0.1.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GatewayConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub cors_origins: Vec<String>,
+}
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 18434,
+            cors_origins: Vec::new(),
+        }
+    }
+}
+impl GatewayConfig {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.port < 1024 || self.cors_origins.len() > 32 {
+            return Err(Error::InvalidInput);
+        }
+        for origin in &self.cors_origins {
+            let url = reqwest::Url::parse(origin).map_err(|_| Error::InvalidInput)?;
+            // Compare the parsed form with the text so a path, a wildcard or credentials cannot slip in.
+            if !matches!(url.scheme(), "http" | "https")
+                || url.origin().ascii_serialization() != *origin
+            {
+                return Err(Error::InvalidInput);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct AiDatabase(Connection);
 impl AiDatabase {
     /// Open another connection without applying startup interruption recovery.
@@ -111,7 +146,7 @@ impl AiDatabase {
                 CREATE INDEX messages_user_conversation ON messages(user_id, conversation_id);
                 CREATE TABLE operations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
                 PRAGMA user_version = 1;")?;
-        } else if version > 4 {
+        } else if version > 5 {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
         if version < 2 {
@@ -139,6 +174,15 @@ impl AiDatabase {
                 CREATE INDEX message_references_owner_source ON message_references(user_id,source_id);
                 PRAGMA user_version = 4;")?;
         }
+        if version < 5 {
+            tx.execute_batch("CREATE TABLE api_keys (id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL, key_prefix TEXT NOT NULL, verifier BLOB NOT NULL, assistant_ids_json TEXT NOT NULL, raw_models_json TEXT NOT NULL, rate_per_minute INTEGER NOT NULL, max_concurrent INTEGER NOT NULL, created_at TEXT NOT NULL, expires_at TEXT, revoked_at TEXT, last_used_at TEXT, replaced_by TEXT);
+                CREATE TABLE api_usage (key_id TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL, errors INTEGER NOT NULL, rejected INTEGER NOT NULL, output_tokens INTEGER NOT NULL, PRIMARY KEY(key_id,day));
+                CREATE TABLE eval_runs (id TEXT PRIMARY KEY, assistant_id TEXT NOT NULL, assistant_version INTEGER NOT NULL, model TEXT NOT NULL, model_digest TEXT, knowledge_policy TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL, results_json TEXT NOT NULL);
+                ALTER TABLE messages ADD COLUMN assistant_version INTEGER;
+                ALTER TABLE messages ADD COLUMN request_id TEXT;
+                ALTER TABLE conversations ADD COLUMN external_id TEXT;
+                PRAGMA user_version = 5;")?;
+        }
         tx.execute("DELETE FROM knowledge_chunks WHERE revision_id IN (SELECT id FROM knowledge_revisions WHERE status IN ('queued','extracting','indexing'))", [])?;
         tx.execute("UPDATE knowledge_revisions SET status='interrupted', error_code='interrupted', error_message='Import was interrupted. Please try again.' WHERE status IN ('queued','extracting','indexing')", [])?;
         tx.execute(
@@ -164,6 +208,69 @@ impl AiDatabase {
             .map(|v| serde_json::from_str(&v).map_err(Error::from))
             .unwrap_or_else(|| Ok(AiSettings::default()))
     }
+    /// Results of real chat tests by model name. Declared capabilities are not stored: the runtime reports them.
+    pub fn model_tests(&self) -> Result<serde_json::Value, Error> {
+        use rusqlite::OptionalExtension;
+        let value: Option<String> = self
+            .0
+            .query_row("SELECT value FROM settings WHERE key='model_tests'", [], |r| r.get(0))
+            .optional()?;
+        Ok(value
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_else(|| serde_json::json!({})))
+    }
+    pub fn record_model_test(&self, model: &str, ok: bool, at: &str) -> Result<(), Error> {
+        let mut tests = self.model_tests()?;
+        tests[model] = serde_json::json!({"ok":ok,"at":at});
+        self.0.execute("INSERT INTO settings(key,value) VALUES('model_tests',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![serde_json::to_string(&tests)?])?;
+        Ok(())
+    }
+    /// Saves one evaluation run. Reference excerpts are removed first, because a run outlives
+    /// its sources and a deleted document's text must not survive here.
+    pub fn eval_run_save(&self, run: &serde_json::Value) -> Result<(), Error> {
+        let mut results = run["results"].clone();
+        for result in results.as_array_mut().into_iter().flatten() {
+            if let Some(passages) = result.pointer_mut("/retrieval/passages").and_then(|p| p.as_array_mut()) {
+                for passage in passages {
+                    passage["excerpt"] = serde_json::json!("");
+                }
+            }
+        }
+        self.0.execute(
+            "INSERT INTO eval_runs(id,assistant_id,assistant_version,model,model_digest,knowledge_policy,created_at,status,results_json) VALUES(?1,?2,?3,?4,?5,?6,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?7,?8)",
+            params![run["id"].as_str(), run["assistantId"].as_str(), run["assistantVersion"].as_i64(), run["model"].as_str(), run["modelDigest"].as_str(), run["knowledgePolicy"].as_str(), run["status"].as_str(), serde_json::to_string(&results)?],
+        )?;
+        self.0.execute("DELETE FROM eval_runs WHERE assistant_id=?1 AND id NOT IN (SELECT id FROM eval_runs WHERE assistant_id=?1 ORDER BY created_at DESC LIMIT 50)", params![run["assistantId"].as_str()])?;
+        Ok(())
+    }
+    pub fn eval_runs(&self, assistant: &str) -> Result<Vec<serde_json::Value>, Error> {
+        let mut stmt = self.0.prepare("SELECT id,assistant_id,assistant_version,model,model_digest,knowledge_policy,created_at,status,results_json FROM eval_runs WHERE assistant_id=?1 ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([assistant], |r| {
+            let results: String = r.get(8)?;
+            Ok(serde_json::json!({
+                "id":r.get::<_,String>(0)?,"assistantId":r.get::<_,String>(1)?,"assistantVersion":r.get::<_,Option<i64>>(2)?,
+                "model":r.get::<_,String>(3)?,"modelDigest":r.get::<_,Option<String>>(4)?,"knowledgePolicy":r.get::<_,String>(5)?,
+                "createdAt":r.get::<_,String>(6)?,"status":r.get::<_,String>(7)?,
+                "results":serde_json::from_str::<serde_json::Value>(&results).unwrap_or_else(|_| serde_json::json!([])),
+            }))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    pub fn gateway_config(&self) -> Result<GatewayConfig, Error> {
+        use rusqlite::OptionalExtension;
+        let value: Option<String> = self
+            .0
+            .query_row("SELECT value FROM settings WHERE key='gateway'", [], |r| r.get(0))
+            .optional()?;
+        value
+            .map(|v| serde_json::from_str(&v).map_err(Error::from))
+            .unwrap_or_else(|| Ok(GatewayConfig::default()))
+    }
+    pub fn set_gateway_config(&self, config: &GatewayConfig) -> Result<(), Error> {
+        config.validate()?;
+        self.0.execute("INSERT INTO settings(key,value) VALUES('gateway',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![serde_json::to_string(config)?])?;
+        Ok(())
+    }
     pub fn set_settings(&self, settings: &AiSettings) -> Result<(), Error> {
         loopback_url(&settings.base_url)?;
         self.0.execute("INSERT INTO settings(key,value) VALUES('settings',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![serde_json::to_string(settings)?])?;
@@ -180,7 +287,7 @@ mod tests {
         {
             let db = AiDatabase::open(dir.path()).unwrap();
             db.create_conversation("owner", "c", "kept", None).unwrap();
-            db.0.execute_batch("DROP TRIGGER knowledge_chunks_ai; DROP TRIGGER knowledge_chunks_ad; DROP TRIGGER knowledge_chunks_au; DROP TABLE knowledge_fts; DROP TABLE knowledge_chunks; DROP TABLE knowledge_revisions; DROP TABLE knowledge_sources; DROP TABLE message_references; ALTER TABLE messages DROP COLUMN retrieval_json; PRAGMA user_version=3;").unwrap();
+            db.0.execute_batch("DROP TRIGGER knowledge_chunks_ai; DROP TRIGGER knowledge_chunks_ad; DROP TRIGGER knowledge_chunks_au; DROP TABLE knowledge_fts; DROP TABLE knowledge_chunks; DROP TABLE knowledge_revisions; DROP TABLE knowledge_sources; DROP TABLE message_references; ALTER TABLE messages DROP COLUMN retrieval_json; DROP TABLE api_keys; DROP TABLE api_usage; DROP TABLE eval_runs; ALTER TABLE messages DROP COLUMN assistant_version; ALTER TABLE messages DROP COLUMN request_id; ALTER TABLE conversations DROP COLUMN external_id; PRAGMA user_version=3;").unwrap();
         }
         let db = AiDatabase::open(dir.path()).unwrap();
         assert_eq!(
@@ -194,7 +301,7 @@ mod tests {
         let version: i64 =
             db.0.pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         db.0.execute(
             "INSERT INTO knowledge_sources VALUES('s','owner','name','txt','now','now',NULL)",
             [],
@@ -284,3 +391,6 @@ pub mod assistant;
 mod assistant_repository;
 
 pub mod knowledge;
+
+pub mod api_keys;
+pub mod model_source;

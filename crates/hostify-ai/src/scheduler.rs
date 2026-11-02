@@ -510,6 +510,8 @@ mod tests {
                 status: status.into(),
                 usage: None,
                 retrieval: None,
+                assistant_version: None,
+                request_id: None,
             };
         let messages = vec![
             message("1", "user", "old history", "complete"),

@@ -298,6 +298,97 @@ Shell file picker (Claude): `pick_path` accepts kind `"knowledge"` and filters t
 | `docs/AI_API.md`, `docs/AI_ARCHITECTURE.md`, `docs/AI_HANDOFF.md` | Claude writes, after reviewing Codex's Log entries |
 
 
+## Milestone 4 contract: local gateway, keys and open model choice (Claude, 2026-11-02)
+
+Binding for both agents. A change needs an edit here and a Log line. Do not commit.
+
+### Principals and storage (AI schema `user_version` 5)
+
+* Every key belongs to a principal `apikey:<principalId>`. That string is the `user_id` of the key's conversations and messages, so existing `WHERE user_id=` filters isolate them and the desktop's `owner` lists never show them. Rotation keeps the principal, so conversations survive it. Separate keys have separate principals and cannot read each other's conversations; a wrong or foreign ID is `not_found`, never `forbidden`.
+* Assistants and knowledge sources stay owned by `owner`. Retrieval always uses `owner` as the source owner. `message_references` scrubbing on source delete must therefore match by `source_id` across all principals, and "source still exists" checks must look up `owner`, not the message's user.
+* New tables: `api_keys(id, principal_id, name, key_prefix, verifier, assistant_ids_json, raw_models_json, rate_per_minute, max_concurrent, created_at, expires_at, revoked_at, last_used_at, replaced_by)`, `api_usage(key_id, day, requests, errors, rejected, output_tokens, PRIMARY KEY(key_id,day))`, `eval_runs(id, assistant_id, assistant_version, model, model_digest, knowledge_policy, created_at, status, results_json)`. New columns: `messages.assistant_version`, `messages.request_id`, `conversations.external_id`. Gateway config is the settings row `key='gateway'`. No prompt or reply text goes in usage.
+
+### Keys
+
+Format `hfy_<8 lowercase base32 id>_<43 base64url secret>`: 32 bytes from the OS RNG. Stored: the id prefix and the SHA-256 of the whole key (the secret is high entropy, so a slow hash adds nothing). Compare with `subtle`. Never log, store in an event, or put the full key in a URL. Only the create and rotate responses contain it.
+Validity: not revoked, not expired, id found. All failures return the same `401 invalid_api_key`.
+Scopes: `assistantIds` must be non-empty unless `rawModels` is set. `rawModels` defaults to empty, which means no raw inference; there is no wildcard.
+Rotation: `{id, graceSeconds?}` creates a new key with the same principal, scopes and limits. The old key has `replaced_by` set and `expires_at` set to now + grace (default 0, max 86400).
+Revocation: new requests fail immediately and in-flight requests of that key are cancelled immediately.
+Admin IPC, desktop only, never over the gateway: `ai_api_keys`, `ai_api_key_create {name, assistantIds, rawModels?, expiresAt?, ratePerMinute? (default 60, 1-6000), maxConcurrent? (default 2, 1-16)}` returning `{key, secret}`, `ai_api_key_update {id, name?, assistantIds?, rawModels?, expiresAt?, ratePerMinute?, maxConcurrent?}`, `ai_api_key_revoke {id}`, `ai_api_key_rotate {id, graceSeconds?}` returning `{key, secret}`, `ai_api_usage {id?, days? (default 30)}`, `ai_gateway_status`, `ai_gateway_configure {enabled, port, corsOrigins}`.
+`ApiKey` JSON: `{id, name, prefix, assistantIds, rawModels, ratePerMinute, maxConcurrent, createdAt, expiresAt, revokedAt, lastUsedAt, replacedBy, state: "active"|"expired"|"revoked"}`.
+
+### Gateway
+
+* Own listener in `crates/hostify-engine/src/gateway.rs`, hyper 1 HTTP/1.1, bound to `127.0.0.1` only. There is no bind-address setting at all, so wildcard or LAN binding cannot be configured. Default port 18434, disabled by default, port 1024-65535, occupied port is `port_in_use` and leaves the gateway stopped. A gateway failure must never stop the engine or hosted sites. No `unwrap`/`expect` on request data: release builds use `panic = "abort"`.
+* Disabling the gateway or AI cancels in-flight gateway requests and closes the listener. It does not touch Ollama or sites.
+* `GatewayConfig {enabled, port, corsOrigins}`. `ai_gateway_status` returns `{enabled, state: "stopped"|"running"|"failed", url, port, error?, activeRequests, ready: bool, runtimeReachable}`.
+* Rejected before routing: `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (`421 invalid_host`, stops DNS rebinding). `Origin` not in `corsOrigins` (`403 origin_not_allowed`). Allowed origins get the exact origin echoed, never `*`, plus `OPTIONS` preflight. Origins must be `http(s)://host[:port]` with no path.
+* Limits: body 1 MiB (`413 body_too_large`), read through `http_body_util::Limited`. Header read 10 s, body read 10 s. 64 connections at most. Non-JSON body on POST `415 unsupported_media_type`. Invalid JSON or UTF-8 `400 invalid_json`. Unknown route `404 not_found`. Wrong method `405 method_not_allowed` with `Allow`. Per-key token bucket `429 rate_limited` with `Retry-After`. Per-key concurrency `429 key_busy`. Global: existing `AiService::admit`, `settings.max_concurrent + queue_max`, `503 queue_full` with `Retry-After`. Request timeout `settings.request_timeout_sec`, `504 timeout`. Input and output bounds are the existing assistant limits, `400 input_too_large`.
+* Client disconnect cancels the request for streaming and non-streaming alike, through a drop guard on the handler. The token releases scheduler capacity. The partial assistant message is saved as `stopped`.
+* Backpressure: deltas go through a bounded channel of 1024 chunks using `try_send`, because the turn runs on a blocking thread. A full channel means a stalled client: cancel with status `stopped`. Do not call `blocking_send` inside `Handle::block_on`: it panics, and a panic aborts the engine.
+* Errors everywhere: `{"error":{"code","message","type","requestId"}}` with an `X-Request-Id` header. Messages never contain paths, keys, prompts or internal exception text. `type` is `invalid_request_error`, `authentication_error`, `permission_error`, `rate_limit_error` or `server_error`.
+
+### Routes (all implemented, nothing else is)
+
+| Route | Auth | Result |
+|---|---|---|
+| `GET /healthz` | none | `{"status":"ok"}` |
+| `GET /readyz` | none | `{"status":"ready"\|"not_ready"}` only, runtime reachability; no versions, models or paths |
+| `GET /v1/assistants` | key | `{data:[{id,name,description,publishedVersion}]}` limited to scope, published only, no instructions |
+| `POST /v1/conversations` | key | `{assistantId, externalId?}` (externalId max 256, metadata only, not authorization). `201 {id,assistantId,externalId,createdAt}` |
+| `GET /v1/conversations/{id}` | key | Own conversation with messages and references |
+| `POST /v1/conversations/{id}/messages` | key | `{content, stream?}` |
+| `POST /v1/requests/{requestId}/cancel` | key | `{cancelled:bool}`, own requests only |
+| `POST /v1/chat/completions` | key | Bounded OpenAI-style chat, stateless |
+
+Native reply (and the SSE `done` event): `{requestId, conversationId, messageId, assistantId, assistantVersion, model, status: "complete"|"stopped"|"failed", content, result: {kind:"answer"|"fallback"|"handoff", reason?, handoff?}, evidence: "none"|"weak"|"matched"|null, references: [{label,sourceName,revisionNumber,page,heading,lineStart,lineEnd,excerpt,cited}], usage?}`. `usage` only when the runtime reported it. A handoff is data for the caller and does not notify anyone. Native SSE events: `start {requestId,conversationId,assistantVersion}`, `delta {text}`, `done {...}`, `error {error}`. Stream headers are held until the first text or final result: a failure before text returns a real HTTP status; a failure after headers is an `error` event, then the stream ends. A request ID reaches the client only with the first stream event or the `X-Request-Id` response header; cancel a waiting request by disconnecting. `stream_stalled` is a mid-stream error code.
+**Version policy:** each message resolves the assistant's current published version at request start and records it on the assistant message, so a conversation follows newer versions and history shows which version answered. A deleted or unpublished assistant, or one removed from the key's scope, is `404 assistant_unavailable` or `403 assistant_not_permitted`: never plain chat. Drafts are unreachable.
+**Compatible endpoint:** `model` is `assistant:<id>` or, only with a matching `rawModels` entry, `raw:<tag>`. Anything else is `400 model_not_permitted`, and a raw request without scope is `403 model_not_permitted`. Accepted fields: `model, messages, stream, stream_options.include_usage, user`; `max_tokens` and `temperature` are accepted only for `raw:`. Any other field is `400 unsupported_field` naming it. Roles `user` and `assistant` only for assistants; a `system` message is `400 unsupported_field`, so a caller cannot override assistant policy. Raw requests may send `system`. Text content only. Response is `chat.completion` or `chat.completion.chunk` then `data: [DONE]`, plus `x_hostify {requestId, assistantVersion, result, evidence, references}`. A mid-stream failure sends `data: {"error":{...}}` and closes without `[DONE]`. Not full OpenAI compatibility: no tools, images, `n`, or other endpoints.
+
+### Model choice
+
+* Separate modules: `hostify-ai/src/model_source.rs` (identifier validation, Ollama registry and Hugging Face metadata adapters), `runtime.rs` (Ollama adapter), `catalog.rs` (curated list and estimates).
+* **Identifier rule:** a bare Ollama tag `[a-z0-9][a-z0-9._-]*(/...)?(:tag)?`, or `hf.co/<owner>/<repo>[:quant]`. Max 200 chars. Reject schemes, `..`, backslashes, whitespace, control characters, and any other registry host, including `localhost:5000/x` and IP addresses, because Ollama would contact that host (`invalid_model_name`).
+* **Metadata:** HTTPS GET to fixed hosts only (`registry.ollama.ai`, `huggingface.co`), redirects off, 15 s, 4 MiB response limit, no credentials, never prompts or documents. Base URLs are injectable for tests only, not through settings. No runtime or Hugging Face URL comes from a caller.
+* `ai_model_inspect {name}` returns `{name, source: "ollama"|"huggingface", runnable: bool|null, unsupportedReason?, downloadBytes?, format?, quantization?, architecture?, license?: {name,url}, gated: bool|null, revision?, sourceUrl, fields known or null}`. Unknown stays null. `ai_model_search {query}` searches the curated catalog plus Hugging Face GGUF repositories and returns the same shape marked `source`. Search has no capability filter. Inspect also returns engine-filled `destination`, `diskFreeBytes`, `estRamBytes` and `compatibility`. There is no Ollama library search because Ollama publishes no search API.
+* **Unsupported:** Hugging Face repos without GGUF, gated or private repos, and repos with `custom_code`/`trust_remote_code` are returned with `runnable:false` and the exact reason. Hostify holds no source tokens in this milestone, since Ollama performs the pull. That is a stated limitation, not a credential flow. No code from a model repo ever runs.
+* `ai_model_pull {name}` validates the identifier instead of the catalog. It requires `free disk >= downloadBytes * 1.1` when both are known (`insufficient_disk`). The runtime's result decides success. Ollama verifies layer digests; that is integrity, not publisher authenticity.
+* **Local import:** `ai_model_import {path, name}` from the native picker (`pick_path` kind `"gguf"`). Must be a regular `.gguf` file with the `GGUF` magic; reparse points are rejected; limit 256 GiB. It streams to Ollama (`POST /api/blobs/sha256:<digest>`, then `/api/create`), so Ollama holds a copy and the original is never changed or deleted. Events are `ai_op` with `kind:"import"`.
+* **Capabilities:** `ai_models` adds `capabilities: {declared: string[] | null, tested: {chat?: {ok, at}}, contextLength?, family?, format?, quantization?}` from `/api/show`. Declared is not proof. A model whose declared list has `embedding` and lacks `completion` cannot be published (`model_incompatible`), and the picker hides it. Removed or failing models return `model_missing` or `model_load_failed`, never another model.
+* **Evaluation:** `ai_eval_run` adds optional `model` to run the set against an installed model, and each run is saved to `eval_runs`. `ai_eval_runs {assistantId}` lists them.
+
+### Ownership for M4
+
+| Area | Owner |
+|---|---|
+| `crates/hostify-ai/src/api_keys.rs`, schema v5 in `lib.rs`, store changes for cross-principal references | Codex |
+| `crates/hostify-engine/src/gateway.rs` (listener, routing, auth, limits, SSE) and `crates/hostify-engine/tests/ai_gateway.rs` | Codex |
+| `crates/hostify-ai/src/model_source.rs` with tests | Codex |
+| `crates/hostify-engine/src/ai_gateway_turn.rs` (assistant and knowledge turn for a principal), `ai.rs` wiring, model IPC, `runtime.rs` import, eval runs | Claude |
+| `src/ai/**`, `src-tauri/**`, `tests/ui/**`, `tests/unit/**`, `examples/ai-gateway/**`, docs | Claude |
+| Cargo manifests and `Cargo.lock`: only Claude, because Codex has no network | Claude |
+
+Codex writes no Arabic. Claude writes Arabic tests and copy.
+
+## Log for M4
+
+* 2026-11-02 Claude, final check outside Codex's sandbox: cargo test (-j 2, offline) hostify-ai 43 passed, hostify-engine 97 passed and 27 ignored, hostify-desktop 7 passed. Codex's DPAPI failure does not occur outside its sandbox. Ignored real-model test `live_gateway_customer_support` passed against the installed qwen2.5:0.5b with isolated data. Not done: a real pull, a real GGUF import, the sample backend against a real model, and any check in the desktop app.
+
+* 2026-11-02 C5: Codex C2 delivered only a partial gateway; Claude rewrote `gateway.rs` and wrote `ai_admin.rs`, `ai_gateway_turn.rs`, the examples and frontend. Codex C4 wrote `ai_models.rs` and reviewed Claude's code: the revocation race was real and fixed by re-checking the key after registering; Codex later corrected its other finding, since eval excerpts are scrubbed. A UI test caught a React update loop in the create-key dialog, fixed by Claude. On the user's instruction Codex then did C5. There was no live back-and-forth.
+* 2026-11-02 C5: Fixed the model test harness to allow unknown local model storage when OLLAMA_MODELS is unset and to consume chunked fake-runtime uploads before responding.
+* 2026-11-02 C5: Fixed the scheduler test fixture to initialize the new `assistant_version` and `request_id` fields; the missing fields prevented hostify-ai tests from compiling.
+
+* 2026-11-02 Codex C4: added offline fake-runtime and fake-source model dispatch tests and reviewed the requested gateway, model, evaluation and frontend files; follow-up added metadata and knowledge-backed evaluation coverage, confirming stored passage excerpts are empty. With CARGO_TARGET_DIR=target/agent and TEMP, TMP and OLLAMA_MODELS=target/agent-tmp, cargo test -p hostify-engine --test ai_models --offline -j 1 passed 9 tests, 0 failed (previous run: 6 passed, 0 failed).
+
+* 2026-11-02 Codex C2: partial gateway listener and basic routes only; inference, cancellation, limits, accounting and the full required integration coverage remain incomplete. Offline ai_gateway: 1 passed; engine check --tests passed.
+
+* 2026-11-02 Codex C1: added schema v5, key storage and cross-principal reference scrubbing. The retrieval source owner is fixed to owner because repository.rs is outside the permitted edit scope. Offline hostify-ai test: 31 passed, 4 model_source tests failed; engine check --tests passed with an existing hostify-core unused import warning.
+
+* 2026-11-02 Codex C3: implemented fixed-host model metadata, identifier validation and local fake-server tests; cargo test -p hostify-ai --offline model_source passed 5 tests.
+
+* 2026-11-02 Claude: wrote this contract before the code and added the crates. Direct collaboration means launching Codex as a subagent through `codex:codex-rescue`; there is no live back-and-forth.
+
 ## Log for M3
 
 * 2026-11-02 Codex review of Claude's code, read-only, findings not reproduced by Codex. Claude confirmed all four by reading the code and fixed them: a reply finishing after a delete could save its excerpt again; the import timeout dropped a running job, so a late activation could be marked failed (the timeout now cancels the job instead); delete could leave files while a PDF child still held them (the job now removes them after the child exits, and startup sweeps any leftovers); two simultaneous updates could both pass admission (the queue place and source are now reserved together before preparation). The deleted-excerpt fix, delete during import and simultaneous updates have tests. The timeout fix has none, because it would need a 300 s wait or a test-only timer.

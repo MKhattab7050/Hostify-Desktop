@@ -113,6 +113,7 @@ impl AiDatabase {
         &self,
         owner: &str,
         message: &str,
+        source_owner: &str,
         retrieval: &serde_json::Value,
     ) -> Result<(), Error> {
         let tx = self.0.unchecked_transaction()?;
@@ -122,7 +123,7 @@ impl AiDatabase {
         )?;
         for p in retrieval["passages"].as_array().into_iter().flatten() {
             // A source deleted while the reply was generating must not get its excerpt back.
-            tx.execute("INSERT INTO message_references(user_id,message_id,source_id,source_name,revision_id,revision_number,label,page,heading,line_start,line_end,excerpt,cited,deleted) SELECT ?1,id,?3,?4,?5,?6,?7,?8,?9,?10,?11,CASE WHEN EXISTS(SELECT 1 FROM knowledge_sources s WHERE s.user_id=?1 AND s.id=?3) THEN ?12 ELSE '' END,?13,NOT EXISTS(SELECT 1 FROM knowledge_sources s WHERE s.user_id=?1 AND s.id=?3) FROM messages WHERE user_id=?1 AND id=?2",params![owner,message,p["sourceId"].as_str(),p["sourceName"].as_str(),p["revisionId"].as_str(),p["revisionNumber"].as_i64(),p["label"].as_str(),p["page"].as_i64(),p["heading"].as_str(),p["lineStart"].as_i64(),p["lineEnd"].as_i64(),p["excerpt"].as_str().unwrap_or(""),p["cited"].as_bool().unwrap_or(false)])?;
+            tx.execute("INSERT INTO message_references(user_id,message_id,source_id,source_name,revision_id,revision_number,label,page,heading,line_start,line_end,excerpt,cited,deleted) SELECT ?1,id,?3,?4,?5,?6,?7,?8,?9,?10,?11,CASE WHEN EXISTS(SELECT 1 FROM knowledge_sources s WHERE s.user_id=?14 AND s.id=?3) THEN ?12 ELSE '' END,?13,NOT EXISTS(SELECT 1 FROM knowledge_sources s WHERE s.user_id=?14 AND s.id=?3) FROM messages WHERE user_id=?1 AND id=?2",params![owner,message,p["sourceId"].as_str(),p["sourceName"].as_str(),p["revisionId"].as_str(),p["revisionNumber"].as_i64(),p["label"].as_str(),p["page"].as_i64(),p["heading"].as_str(),p["lineStart"].as_i64(),p["lineEnd"].as_i64(),p["excerpt"].as_str().unwrap_or(""),p["cited"].as_bool().unwrap_or(false),source_owner])?;
         }
         let mut meta = retrieval.clone();
         if let Some(object) = meta.as_object_mut() {
@@ -153,7 +154,7 @@ impl AiDatabase {
             .flatten();
         let Some(meta) = meta else { return Ok(None) };
         let mut retrieval: serde_json::Value = serde_json::from_str(&meta)?;
-        let mut stmt = self.0.prepare("SELECT m.label,m.source_id,m.source_name,m.revision_id,m.revision_number,m.page,m.heading,m.line_start,m.line_end,m.excerpt,m.cited,m.deleted,(SELECT s.active_revision_id FROM knowledge_sources s WHERE s.id=m.source_id AND s.user_id=m.user_id) FROM message_references m WHERE m.user_id=?1 AND m.message_id=?2 ORDER BY m.id")?;
+        let mut stmt = self.0.prepare("SELECT m.label,m.source_id,m.source_name,m.revision_id,m.revision_number,m.page,m.heading,m.line_start,m.line_end,m.excerpt,m.cited,m.deleted,(SELECT s.active_revision_id FROM knowledge_sources s WHERE s.id=m.source_id AND s.user_id='owner') FROM message_references m WHERE m.user_id=?1 AND m.message_id=?2 ORDER BY m.id")?;
         let passages = stmt
             .query_map(params![owner, message], |r| {
                 let revision: String = r.get(3)?;
@@ -345,8 +346,8 @@ impl AiDatabase {
             return Err(Error::InvalidInput);
         }
         tx.execute(
-            "UPDATE message_references SET excerpt='',deleted=1 WHERE user_id=?1 AND source_id=?2",
-            params![owner, id],
+            "UPDATE message_references SET excerpt='',deleted=1 WHERE source_id=?1",
+            params![id],
         )?;
         let rows = {
             let mut s = tx.prepare("SELECT id,draft_json FROM assistants WHERE user_id=?1")?;
@@ -393,6 +394,24 @@ mod tests {
         chunk::KnowledgeChunk,
         retrieve::{LexicalRetriever, Retriever},
     };
+    #[test]
+    fn cross_principal_reference_is_preserved_then_scrubbed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = AiDatabase::open(dir.path()).unwrap();
+        db.knowledge_create("owner", "s", "doc", "txt", "r", "hash", 1).unwrap();
+        db.knowledge_activate("owner", "s", "r").unwrap();
+        db.0.execute("INSERT INTO conversations(id,user_id,title,updated_at) VALUES('c','apikey:x','x','now')", []).unwrap();
+        db.0.execute("INSERT INTO messages(id,conversation_id,user_id,role,content,created_at,status) VALUES('m','c','apikey:x','assistant','x','now','complete')", []).unwrap();
+        let retrieval = serde_json::json!({"passages":[{"sourceId":"s","sourceName":"doc","revisionId":"r","revisionNumber":1,"label":"S1","excerpt":"secret","cited":true}]});
+        db.knowledge_save_references("apikey:x", "m", "owner", &retrieval).unwrap();
+        let result = db.knowledge_message_retrieval("apikey:x", "m").unwrap().unwrap();
+        assert_eq!(result["passages"][0]["excerpt"], "secret");
+        assert_eq!(result["passages"][0]["stale"], false);
+        db.knowledge_delete("owner", "s", "doc").unwrap();
+        let result = db.knowledge_message_retrieval("apikey:x", "m").unwrap().unwrap();
+        assert_eq!(result["passages"][0]["excerpt"], "");
+        assert_eq!(result["passages"][0]["deleted"], true);
+    }
     #[test]
     fn isolation_arabic_injection_atomic_replacement_and_delete_scrub() {
         let dir = tempfile::tempdir().unwrap();
@@ -460,7 +479,7 @@ mod tests {
         assert_eq!(reference, (String::new(), 1));
         // A reply that finishes after the delete cannot bring the excerpt back.
         let late = serde_json::json!({"passages":[{"sourceId":"s","sourceName":"doc","revisionId":"r1","revisionNumber":1,"label":"S1","excerpt":"secret","cited":true}]});
-        db.knowledge_save_references("owner", "m", &late).unwrap();
+        db.knowledge_save_references("owner", "m", "owner", &late).unwrap();
         let reference: (String, i64) =
             db.0.query_row("SELECT excerpt,deleted FROM message_references", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))

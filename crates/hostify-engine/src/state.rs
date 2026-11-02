@@ -415,12 +415,13 @@ impl Engine {
             publishing: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
-    fn ai(&self) -> Arc<crate::ai::AiService> {
+    pub fn ai(&self) -> Arc<crate::ai::AiService> {
         self.ai_service
-            .get_or_init(|| Arc::new(crate::ai::AiService::new(self.store.clone())))
+            .get_or_init(|| crate::ai::AiService::new(self.store.clone()))
             .clone()
     }
     pub async fn shutdown(&self) {
+        self.ai().gateway.stop().await;
         crate::build::shutdown(self).await;
         let tasks = self
             .verifiers
@@ -534,6 +535,9 @@ impl Engine {
                 }
             }
         }
+        // A gateway that cannot start records why and leaves the engine and sites alone.
+        let ai = self.ai();
+        tokio::spawn(async move { ai.gateway_restore().await });
         // Retry durable cleanup failures while the engine remains running, serialized with publish.
         let store = self.store.clone();
         let secrets = self.secrets.clone();

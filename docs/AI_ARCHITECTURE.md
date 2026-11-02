@@ -51,3 +51,15 @@ Status columns mean independently demonstrated, not merely designed. Test-double
 
 The local fake_ollama test double covers model missing, pull progress and cancellation, chat reasoning filtering, stop, and timeout. Closed-loopback connection failures and connect timeouts map to runtime_offline; slow responses after connecting map to timeout. Registry VRAM can be unavailable or truncated for the DWORD fallback. Running-site coexistence with fake runtime failures is tested. Recent complete history is trimmed conservatively to the context estimate. Chat and operation events are wired; real inference remains unverified.
 
+
+## Milestone 4 module map and model sources
+
+`gateway.rs` owns the loopback listener, HTTP routing, auth, limits and SSE; `ai_gateway_turn.rs` runs principal-scoped turns and shapes results; `ai_admin.rs` implements desktop administration; `hostify-ai/src/api_keys.rs` stores key verifiers and scopes; `hostify-ai/src/model_source.rs` validates identifiers and inspects fixed metadata sources. Each key has an isolated `apikey:<principalId>` principal. Rotation retains that principal; assistants and knowledge remain owner-owned and are accessed only within key scope. Each turn resolves the currently published assistant version at its start and records it; drafts are not exposed.
+
+| Source/runtime | Support | Capability evidence |
+|---|---|---|
+| Ollama library tag | Validated tag, inspect and pull through Ollama | Runtime `/api/show` capabilities are declared; only recorded chat checks are tested. License metadata is often unknown. |
+| Hugging Face GGUF via `hf.co` | Public GGUF metadata and pull through Ollama | Metadata is declared, not proof of successful inference; runtime and recorded chat tests provide separate evidence. |
+| Local GGUF import | Validated regular GGUF file copied into Ollama | Runtime declarations and recorded chat tests are separate; import alone does not prove chat works. |
+| Gated/private repos, non-GGUF, custom code | Unsupported; no source tokens or repository code execution | No capability claim. |
+| Other registries or runtimes | Unsupported | No capability claim. |

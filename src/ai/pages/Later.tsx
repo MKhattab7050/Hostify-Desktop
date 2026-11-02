@@ -15,9 +15,6 @@ const titles: Record<Page, string> = {
 };
 
 const later: Partial<Record<Page, string>> = {
-  assistants: 'Create reusable assistants with instructions. Instructions do not retrain the model.',
-  knowledge: 'Add sources for conversations. Knowledge does not retrain the model.',
-  api: 'Connect other applications through an AI API.',
   remote: 'Access AI Studio from another device through a separate gateway.',
   activity: 'Review AI operations and usage.',
 };

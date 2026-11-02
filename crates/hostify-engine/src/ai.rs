@@ -37,7 +37,7 @@ pub(crate) fn optional<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>> {
     }
 }
 
-fn model_names_match(left: &str, right: &str) -> bool {
+pub(crate) fn model_names_match(left: &str, right: &str) -> bool {
     fn normalized(name: &str) -> (&str, &str) {
         match name.rsplit_once(':') {
             Some((base, tag)) if !tag.contains('/') => (base, tag),
@@ -117,7 +117,7 @@ fn answers_without_model(
 }
 
 /// Retrieval for a run that saves nothing. None when the assistant has no sources.
-async fn retrieve_transient(
+pub(crate) async fn retrieve_transient(
     root: &std::path::Path,
     settings: &AiSettings,
     config: &hostify_ai::assistant::AssistantConfig,
@@ -142,7 +142,7 @@ async fn retrieve_transient(
     .map_err(internal_runtime)?
 }
 
-async fn run_transient<F>(
+pub(crate) async fn run_transient<F>(
     settings: &AiSettings,
     config: &hostify_ai::assistant::AssistantConfig,
     messages: Vec<Value>,
@@ -236,19 +236,126 @@ where
     Ok((output, parsed, usage))
 }
 
+/// What one saved turn produced. The reply text is already stored on the message.
+pub(crate) struct SavedTurn {
+    pub result: std::result::Result<
+        Option<hostify_ai::assistant::ChatResult>,
+        hostify_ai::runtime::RuntimeError,
+    >,
+    pub status: &'static str,
+    pub content: String,
+    pub usage: Option<Value>,
+    pub retrieval: Option<Value>,
+}
+
+/// Runs one assistant or plain turn for a principal and saves it. Retrieval always reads the
+/// `owner` sources: a principal only decides whose conversation this is.
+/// Call from a blocking thread: this uses `handle.block_on`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_saved_turn(
+    root: &std::path::Path,
+    handle: &tokio::runtime::Handle,
+    scheduler: &Scheduler,
+    settings: &AiSettings,
+    user: &str,
+    conversation_id: &str,
+    message_id: &str,
+    model: &str,
+    content: &str,
+    config: Option<&hostify_ai::assistant::AssistantConfig>,
+    cancel: &tokio_util::sync::CancellationToken,
+    on_retrieval: &mut (dyn FnMut(&Value) + Send),
+    callback: &mut (dyn FnMut(&str) + Send),
+) -> SavedTurn {
+    let mut retrieval: Option<Value> = None;
+    let result = (|| {
+        let mut db = AiDatabase::open_existing(root).map_err(internal_runtime)?;
+        let mut knowledge = None;
+        if let Some(config) = config.filter(|c| !c.knowledge_source_ids.is_empty()) {
+            let found = retrieve_with(&db, settings, config, content).map_err(internal_runtime)?;
+            on_retrieval(&found);
+            if answers_without_model(config, &found) {
+                let (text, parsed) = hostify_ai::assistant::no_evidence_reply(config);
+                callback(&text);
+                db.update_message(user, message_id, &text, "complete", None)
+                    .map_err(internal_runtime)?;
+                retrieval = Some(found);
+                return Ok(Some(parsed));
+            }
+            knowledge = Some(knowledge_context(&found));
+            retrieval = Some(found);
+        }
+        let adapter = OllamaAdapter::new(
+            &settings.base_url,
+            Duration::from_secs(u64::from(settings.request_timeout_sec)),
+        )
+        .map_err(internal_runtime)?;
+        handle.block_on(hostify_ai::scheduler::chat_with_assistant(
+            &adapter,
+            scheduler,
+            &mut db,
+            settings,
+            user,
+            conversation_id,
+            message_id,
+            model,
+            content,
+            cancel,
+            callback,
+            config,
+            knowledge.as_ref(),
+        ))
+    })();
+    let status = match &result {
+        Ok(_) => "complete",
+        Err(e) if e.code == "cancelled" => "stopped",
+        Err(_) => "failed",
+    };
+    let mut usage = None;
+    let mut saved = String::new();
+    if let Ok(db) = AiDatabase::open_existing(root)
+        && let Ok(Some(conversation)) = db.get_conversation(user, conversation_id)
+        && let Some(message) = conversation.messages.iter().find(|m| m.id == message_id)
+    {
+        usage = message.usage.clone();
+        saved = message.content.clone();
+        if message.status == "streaming" {
+            let _ = db.update_message(user, message_id, &message.content, status, usage.as_ref());
+        }
+        // Saved for stopped and failed replies too, so they can still show their evidence.
+        if let Some(found) = retrieval.as_mut() {
+            hostify_ai::assistant::apply_citations(&message.content, found);
+            let _ = db.knowledge_save_references(user, message_id, "owner", found);
+        }
+    }
+    SavedTurn {
+        result,
+        status,
+        content: saved,
+        usage,
+        retrieval,
+    }
+}
+
 pub struct AiService {
     pub(crate) root: PathBuf,
     db: tokio::sync::OnceCell<Arc<Mutex<AiDatabase>>>,
     scheduler: Mutex<Option<(u32, u32, Arc<Scheduler>)>>,
     pub(crate) store: Arc<crate::state::Store>,
-    operations: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
+    pub(crate) operations: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
     pulls: Arc<Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
     pub(crate) knowledge: crate::ai_knowledge::KnowledgeOps,
+    /// Lets the gateway hold the service without a reference cycle.
+    pub(crate) me: std::sync::Weak<AiService>,
+    pub(crate) gateway: Arc<crate::gateway::Gateway>,
+    pub(crate) source_bases: Mutex<
+        Option<(hostify_ai::model_source::SourceUrl, hostify_ai::model_source::SourceUrl)>,
+    >,
 }
 impl AiService {
-    pub fn new(store: Arc<crate::state::Store>) -> Self {
+    pub fn new(store: Arc<crate::state::Store>) -> Arc<Self> {
         let root = store.root.clone();
-        Self {
+        Arc::new_cyclic(|me| Self {
             root,
             db: tokio::sync::OnceCell::new(),
             scheduler: Mutex::new(None),
@@ -256,7 +363,10 @@ impl AiService {
             operations: Arc::new(Mutex::new(HashMap::new())),
             pulls: Arc::new(Mutex::new(HashMap::new())),
             knowledge: crate::ai_knowledge::KnowledgeOps::new(),
-        }
+            me: me.clone(),
+            gateway: Arc::new(crate::gateway::Gateway::new()),
+            source_bases: Mutex::new(None),
+        })
     }
     async fn database(&self) -> Result<Arc<Mutex<AiDatabase>>> {
         let root = self.root.clone();
@@ -432,107 +542,51 @@ impl AiService {
                     last = std::time::Instant::now();
                 }
             };
-            let mut retrieval: Option<Value> = None;
-            let result = (|| -> std::result::Result<Option<hostify_ai::assistant::ChatResult>, hostify_ai::runtime::RuntimeError> {
-                let mut db = AiDatabase::open_existing(&root).map_err(|e| {
-                    hostify_ai::runtime::RuntimeError {
-                        code: "internal",
-                        message: e.to_string(),
-                    }
-                })?;
-                let mut knowledge = None;
-                if let Some((_, config)) = selected.as_ref().filter(|(_, c)| !c.knowledge_source_ids.is_empty()) {
-                    let found = retrieve_with(&db, &settings, config, &content).map_err(internal_runtime)?;
+            let turn = run_saved_turn(
+                &root,
+                &handle,
+                &scheduler,
+                &settings,
+                "owner",
+                &task_cid,
+                &task_aid,
+                &model,
+                &content,
+                selected.as_ref().map(|(_, c)| c),
+                &cancel,
+                &mut |found| {
                     store.emit("ai_chat", json!({"opId":task_op,"conversationId":task_cid,"messageId":task_aid,"retrieval":found}));
-                    if answers_without_model(config, &found) {
-                        let (text, parsed) = hostify_ai::assistant::no_evidence_reply(config);
-                        callback(&text);
-                        db.update_message("owner", &task_aid, &text, "complete", None).map_err(internal_runtime)?;
-                        retrieval = Some(found);
-                        return Ok(Some(parsed));
-                    }
-                    knowledge = Some(knowledge_context(&found));
-                    retrieval = Some(found);
-                }
-                let adapter = OllamaAdapter::new(
-                    &settings.base_url,
-                    Duration::from_secs(u64::from(settings.request_timeout_sec)),
-                )
-                .map_err(|e| hostify_ai::runtime::RuntimeError {
-                    code: "internal",
-                    message: e.to_string(),
-                })?;
-                handle.block_on(hostify_ai::scheduler::chat_with_assistant(
-                    &adapter,
-                    &scheduler,
-                    &mut db,
-                    &settings,
-                    "owner",
-                    &task_cid,
-                    &task_aid,
-                    &model,
-                    &content,
-                    &cancel,
-                    &mut callback,
-                    selected.as_ref().map(|(_, c)| c),
-                    knowledge.as_ref(),
-                ))
-            })();
+                },
+                &mut callback,
+            );
             drop(callback);
             if !pending.is_empty() {
                 std::thread::sleep(Duration::from_millis(50).saturating_sub(last.elapsed()));
                 emit_delta(&pending);
             }
-            let status = match &result {
-                Ok(_) => "complete",
-                Err(e) if e.code == "cancelled" => "stopped",
-                Err(_) => "failed",
-            };
-            let mut usage = None;
-            if let Ok(db) = AiDatabase::open_existing(&root) {
-                if let Ok(Some(conversation)) = db.get_conversation("owner", &task_cid) {
-                    if let Some(message) = conversation.messages.iter().find(|m| m.id == task_aid) {
-                        usage = message.usage.clone();
-                        if message.status == "streaming" {
-                            let _ = db.update_message(
-                                "owner",
-                                &task_aid,
-                                &message.content,
-                                status,
-                                usage.as_ref(),
-                            );
-                        }
-                        // Saved for stopped and failed replies too, so they can still show their evidence.
-                        if let Some(found) = retrieval.as_mut() {
-                            hostify_ai::assistant::apply_citations(&message.content, found);
-                            let _ = db.knowledge_save_references("owner", &task_aid, found);
-                        }
-                    }
-                }
-            }
             if let Ok(mut map) = ops.lock() {
                 map.remove(&task_op);
             }
-            let mut event = json!({"opId":task_op,"conversationId":task_cid,"messageId":task_aid,"done":true,"status":status});
-            if let Ok(Some(ref parsed)) = result {
+            let mut event = json!({"opId":task_op,"conversationId":task_cid,"messageId":task_aid,"done":true,"status":turn.status});
+            if let Ok(Some(ref parsed)) = turn.result {
                 event["result"] = json!(parsed);
             }
-            if let Err(e) = result {
+            if let Err(e) = turn.result {
                 if e.code != "cancelled" {
                     event["error"] = json!({"code":e.code,"message":e.message});
                 }
             }
-            if let Some(usage) = usage {
+            if let Some(usage) = turn.usage {
                 event["usage"] = usage;
             }
-            if let Some(found) = retrieval {
+            if let Some(found) = turn.retrieval {
                 event["retrieval"] = found;
             }
             store.emit("ai_chat", event);
         });
         Ok(json!({"opId":op_id,"userMessageId":user_id,"assistantMessageId":assistant_id}))
     }
-    async fn assistant_config(
+    pub(crate) async fn assistant_config(
         &self,
         id: String,
         target: Value,
@@ -566,7 +620,7 @@ impl AiService {
             serde_json::from_value(data["config"].clone()).map_err(|e| error("internal", e))?,
         ))
     }
-    fn admit(
+    pub(crate) fn admit(
         &self,
         settings: &AiSettings,
         op_id: &str,
@@ -701,7 +755,26 @@ impl AiService {
     }
 
     async fn eval_run(&self, p: Value, settings: AiSettings) -> Result<Value> {
-        let (id, config) = self.transient_config(&p, "assistantId", &settings).await?;
+        let (id, mut config) = self.transient_config(&p, "assistantId", &settings).await?;
+        let version = p["target"].as_i64().unwrap_or(0);
+        let adapter = OllamaAdapter::new(&settings.base_url, Duration::from_secs(5)).map_err(db_error)?;
+        // Optional comparison model. It must exist: a missing one never falls back to the assistant's.
+        let tags = adapter.tags().await.map_err(|e| error(e.code, e.message))?;
+        if let Some(model) = optional(&p, "model")?.filter(|m| !m.trim().is_empty()) {
+            if !tags["models"].as_array().is_some_and(|models| {
+                models.iter().any(|m| m["name"].as_str().is_some_and(|name| model_names_match(name, model)))
+            }) {
+                return Err(error("model_missing", "Model is not installed"));
+            }
+            config.model = model.to_owned();
+        }
+        let digest = tags["models"].as_array().and_then(|models| {
+            models
+                .iter()
+                .find(|m| m["name"].as_str().is_some_and(|name| model_names_match(name, &config.model)))
+                .and_then(|m| m["digest"].as_str().map(str::to_owned))
+        });
+        let run_assistant = id.clone();
         let cases = self
             .work(move |db| {
                 Ok(json!(
@@ -795,6 +868,18 @@ impl AiService {
                     event["error"] = json!({"code":e.code,"message":e.message});
                 }
             }
+            let run = json!({
+                "id":task_id,"assistantId":run_assistant,"assistantVersion":version,"model":config.model,"modelDigest":digest,
+                "knowledgePolicy":json!({"grounding":config.grounding,"sourceIds":config.knowledge_source_ids}).to_string(),
+                "status":event["status"],"results":event["results"],
+            });
+            let run_root = root.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(db) = AiDatabase::open_existing(&run_root) {
+                    let _ = db.eval_run_save(&run);
+                }
+            })
+            .await;
             if let Ok(mut map) = ops.lock() {
                 map.remove(&task_id);
             }
@@ -807,6 +892,7 @@ impl AiService {
         let op_id = uuid::Uuid::new_v4().to_string();
         let task_id = op_id.clone();
         let store = self.store.clone();
+        let root = self.root.clone();
         tokio::spawn(async move {
             let mut metrics = json!({});
             let result = match OllamaAdapter::new(
@@ -840,6 +926,14 @@ impl AiService {
                     message: e.to_string(),
                 }),
             };
+            // Only a real chat counts as a tested capability, whatever the runtime declares.
+            let (test_root, test_model, ok) = (root.clone(), model.clone(), result.is_ok());
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(db) = AiDatabase::open_existing(&test_root) {
+                    let _ = db.record_model_test(&test_model, ok, &chrono::Utc::now().to_rfc3339());
+                }
+            })
+            .await;
             let mut event = json!({"opId":task_id,"kind":"benchmark","model":model,"state":if result.is_ok() {"done"} else {"failed"}});
             if let Err(e) = result {
                 event["error"] = json!({"code":e.code,"message":e.message});
@@ -853,44 +947,17 @@ impl AiService {
         Ok(json!({"opId":op_id}))
     }
     async fn pull_model(&self, p: Value, settings: AiSettings) -> Result<Value> {
-        let model = required(&p, "name")?.to_owned();
-        let catalog = hostify_ai::catalog::catalog().map_err(|e| error("internal", e))?;
-        if !catalog.as_array().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry["id"].as_str() == Some(&model))
-        }) {
-            return Err(error("invalid_input", "Model is not in the catalog"));
-        }
+        let model = self.check_pull(required(&p, "name")?).await?;
         let op_id = uuid::Uuid::new_v4().to_string();
-        let id = op_id.clone();
-        self.work(move |db| {
-            db.create_operation("owner", &id, "pull")
-                .map_err(db_error)?;
-            Ok(json!({}))
-        })
-        .await?;
-        let cancel = tokio_util::sync::CancellationToken::new();
-        self.pulls
-            .lock()
-            .map_err(|e| error("internal", e))?
-            .insert(op_id.clone(), cancel.clone());
+        let cancel = self.begin_model_op(&op_id, "pull").await?;
         let pulls = self.pulls.clone();
         let store = self.store.clone();
         let root = self.root.clone();
         let task_id = op_id.clone();
         tokio::spawn(async move {
-            let db_root = root.clone();
-            let db_id = task_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(db) = AiDatabase::open_existing(&db_root) {
-                    let _ = db.set_operation_state("owner", &db_id, "running");
-                }
-            })
-            .await;
             let result = match OllamaAdapter::new(
                 &settings.base_url,
-                Duration::from_secs(u64::from(settings.request_timeout_sec)),
+                crate::ai_admin::LONG_OP_TIMEOUT,
             ) {
                 Ok(adapter) => {
                     let mut callback = |progress: Value| {
@@ -940,7 +1007,53 @@ impl AiService {
         });
         Ok(json!({"opId":op_id}))
     }
+    /// Records a model operation that `ai_op_cancel` can stop.
+    pub(crate) async fn begin_model_op(
+        &self,
+        op_id: &str,
+        kind: &'static str,
+    ) -> Result<tokio_util::sync::CancellationToken> {
+        let id = op_id.to_owned();
+        self.work(move |db| {
+            db.create_operation("owner", &id, kind).map_err(db_error)?;
+            db.set_operation_state("owner", &id, "running").map_err(db_error)?;
+            Ok(json!({}))
+        })
+        .await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.pulls
+            .lock()
+            .map_err(|e| error("internal", e))?
+            .insert(op_id.to_owned(), cancel.clone());
+        Ok(cancel)
+    }
+    pub(crate) async fn end_model_op(&self, op_id: &str, state: &'static str) {
+        let id = op_id.to_owned();
+        let _ = self
+            .work(move |db| {
+                db.set_operation_state("owner", &id, state).map_err(db_error)?;
+                Ok(json!({}))
+            })
+            .await;
+        if let Ok(mut pulls) = self.pulls.lock() {
+            pulls.remove(op_id);
+        }
+    }
     pub async fn dispatch(&self, method: &str, p: Value) -> Result<Value> {
+        const ADMIN: &[&str] = &[
+            "ai_gateway_status",
+            "ai_gateway_configure",
+            "ai_api_keys",
+            "ai_api_key_create",
+            "ai_api_key_update",
+            "ai_api_key_revoke",
+            "ai_api_key_rotate",
+            "ai_api_usage",
+            "ai_model_inspect",
+            "ai_model_search",
+            "ai_model_import",
+            "ai_eval_runs",
+        ];
         const METHODS: &[&str] = &[
             "ai_knowledge_sources",
             "ai_knowledge_source",
@@ -984,18 +1097,26 @@ impl AiService {
             "ai_conversation_delete",
             "ai_conversation_export",
         ];
-        if !METHODS.contains(&method) {
+        if !METHODS.contains(&method) && !ADMIN.contains(&method) {
             return Err(error("not_found", "Unknown AI method"));
         }
         if method == "ai_settings_set" {
             let settings: AiSettings =
                 serde_json::from_value(p).map_err(|e| error("invalid_input", e))?;
-            return self
+            let enabled = settings.enabled;
+            let saved = self
                 .work(move |db| {
                     db.set_settings(&settings).map_err(db_error)?;
                     Ok(json!(settings))
                 })
-                .await;
+                .await?;
+            // Turning AI off stops the listener and its requests. It does not touch Ollama or sites.
+            if enabled {
+                self.gateway_restore().await;
+            } else {
+                self.gateway.stop().await;
+            }
+            return Ok(saved);
         }
         let settings: AiSettings = serde_json::from_value(
             self.work(|db| Ok(json!(db.settings().map_err(db_error)?)))
@@ -1005,8 +1126,12 @@ impl AiService {
         if method == "ai_settings_get" {
             return Ok(json!(settings));
         }
-        if !settings.enabled && method != "ai_status" {
+        // Revoking stays possible while AI is off: taking access away must never be blocked.
+        if !settings.enabled && !matches!(method, "ai_status" | "ai_api_key_revoke") {
             return Err(error("disabled", "AI is disabled"));
+        }
+        if ADMIN.contains(&method) {
+            return self.admin_dispatch(method, p, &settings).await;
         }
         if method.starts_with("ai_knowledge_") {
             return self.knowledge_dispatch(method, p).await;
@@ -1041,6 +1166,7 @@ impl AiService {
             }) {
                 return Err(error("model_missing", "Model is not installed"));
             }
+            self.check_model_can_chat(&adapter, model).await?;
             // Reject a concurrent draft edit rather than publish an unchecked model.
             let expected = assistant["draft"].clone();
             let user = "owner";
@@ -1356,7 +1482,8 @@ impl AiService {
                 } else {
                     let tags = tags.map_err(|e| error(e.code, e.message))?;
                     let ps = ps.map_err(|e| error(e.code, e.message))?;
-                    let installed: Vec<Value> = tags["models"].as_array().unwrap_or(&vec![]).iter().map(|m| json!({"name":m["name"],"sizeBytes":m["size"],"modifiedAt":m["modified_at"],"family":m["details"]["family"],"quantization":m["details"]["quantization_level"]})).collect();
+                    let mut installed: Vec<Value> = tags["models"].as_array().unwrap_or(&vec![]).iter().map(|m| json!({"name":m["name"],"sizeBytes":m["size"],"modifiedAt":m["modified_at"],"family":m["details"]["family"],"quantization":m["details"]["quantization_level"]})).collect();
+                    self.add_capabilities(&adapter, &mut installed).await;
                     let loaded: Vec<Value> = ps["models"].as_array().unwrap_or(&vec![]).iter().map(|m| json!({"name":m["name"],"sizeBytes":m["size"],"vramBytes":m["size_vram"],"expiresAt":m["expires_at"]})).collect();
                     Ok(
                         json!({"installed":installed,"loaded":loaded,"defaultModel":settings.default_model}),

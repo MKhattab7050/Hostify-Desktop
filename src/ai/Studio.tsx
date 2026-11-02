@@ -4,6 +4,7 @@ import { engineNotice } from './errors';
 import { Head, Resource, primary } from './components/shared';
 import { Assistants } from './pages/Assistants';
 import { Chat } from './pages/Chat';
+import { Integrations } from './pages/Integrations';
 import { Knowledge } from './pages/Knowledge';
 import { Later } from './pages/Later';
 import { Models } from './pages/Models';
@@ -39,6 +40,7 @@ export function Studio() {
           : page === 'chat' ? <Chat />
             : page === 'assistants' ? <Assistants />
             : page === 'knowledge' ? <Knowledge />
+            : page === 'api' ? <Integrations />
             : page === 'settings' ? <SettingsPage />
               : <Later page={page} />}
     </div>

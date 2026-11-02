@@ -13,6 +13,7 @@ import {
   aiEvalCases,
   aiEvalCaseUpsert,
   aiEvalRun,
+  aiEvalRuns,
   errorText,
   subscribe,
 } from '../api';
@@ -29,6 +30,7 @@ import type {
   AiEvalEvent,
   EvalCase,
   EvalResult,
+  EvalRun,
   RetrievalInfo,
 } from '../types';
 
@@ -74,6 +76,8 @@ export function Assistants() {
   const [running, setRunning] = useState(false);
   const [cases, setCases] = useState<EvalCase[]>([]);
   const [results, setResults] = useState<EvalResult[]>([]);
+  const [evalModel, setEvalModel] = useState('');
+  const [pastRuns, setPastRuns] = useState<EvalRun[]>([]);
   const [reason, setReason] = useState('');
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const op = useRef('');
@@ -123,6 +127,7 @@ export function Assistants() {
         evaluation.status === 'stopped' ? 'Run stopped.' : evaluation.status === 'failed' ? 'Run failed.' : 'Run complete.',
       );
       if (evaluation.error) setError(evaluation.error.message);
+      if (item) void aiEvalRuns(item.id).then(setPastRuns).catch(() => undefined);
     }
   };
 
@@ -144,7 +149,13 @@ export function Assistants() {
     setRunning(false);
   };
 
-  const installed = models?.installed.map(model => model.name) ?? [];
+  // A model that only produces embeddings cannot answer, so it is not offered to an assistant.
+  const installed = models?.installed
+    .filter(model => {
+      const declared = model.capabilities?.declared;
+      return !declared || !declared.includes('embedding') || declared.includes('completion');
+    })
+    .map(model => model.name) ?? [];
   const maxOutputTokens = settings?.maxOutputTokens ?? 2048;
   const maxCtx = settings?.numCtx ?? 4096;
   const errors = item ? validateDraft(item.draft, installed, maxOutputTokens, maxCtx) : [];
@@ -196,9 +207,12 @@ export function Assistants() {
     setError('');
     setNewCase(false);
     resetRun();
+    setEvalModel('');
+    setPastRuns([]);
     void aiEvalCases(selected.id)
       .then(setCases)
       .catch(e => setError(errorText(e)));
+    void aiEvalRuns(selected.id).then(setPastRuns).catch(() => undefined);
   };
   const create = async (template: string, name: string) => {
     try {
@@ -254,7 +268,7 @@ export function Assistants() {
     setRunStatus('');
     begin();
     try {
-      const run = await aiEvalRun(item.id, target);
+      const run = await aiEvalRun(item.id, target, evalModel || undefined);
       started(run.opId);
     } catch (e) {
       abandon();
@@ -648,6 +662,18 @@ export function Assistants() {
               These checks look for words and markers. They don't prove an answer is correct.
             </p>
             {targetSelector}
+            <label className="grid gap-1 text-sm font-medium">
+              Model for this run
+              <select
+                className="ai-input"
+                dir="ltr"
+                value={evalModel}
+                onChange={event => setEvalModel(event.target.value)}
+              >
+                <option value="">The assistant's model</option>
+                {installed.map(name => <option key={name} value={name}>{name}</option>)}
+              </select>
+            </label>
             <div className="flex gap-2">
               <Button disabled={newCase} onClick={() => setNewCase(true)}>
                 Add case
@@ -678,6 +704,23 @@ export function Assistants() {
                 onDelete={() => deleteCase(test.id)}
               />
             ))}
+            {pastRuns.length > 0 && (
+              <section className="grid gap-2" aria-label="Past runs">
+                <h3 className="font-semibold">Past runs</h3>
+                {pastRuns.slice(0, 10).map(past => {
+                  const passed = past.results.filter(result => result.passed).length;
+                  return (
+                    <div key={past.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm" data-testid="eval-run">
+                      <span dir="ltr">{new Date(past.createdAt).toLocaleString()}</span>
+                      <span dir="ltr" className="break-all">{past.model}</span>
+                      <span>{past.assistantVersion ? `v${past.assistantVersion}` : 'Draft'}</span>
+                      <span>{passed} of {past.results.length} passed</span>
+                      {past.status !== 'complete' && <span className="text-bad">{past.status === 'stopped' ? 'Stopped' : 'Failed'}</span>}
+                    </div>
+                  );
+                })}
+              </section>
+            )}
           </div>
         )}
         {tab === 'versions' && (

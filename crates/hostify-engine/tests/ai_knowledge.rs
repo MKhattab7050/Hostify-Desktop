@@ -61,8 +61,12 @@ fn fake_ollama(replies: Vec<&str>) -> (String, Arc<Mutex<Vec<Value>>>) {
                 continue;
             }
             let header = String::from_utf8_lossy(&bytes[..header_end]).to_string();
-            if header.starts_with("GET /api/tags ") {
-                let body = r#"{"models":[{"name":"test"}]}"#;
+            if header.starts_with("GET /api/tags ") || header.starts_with("POST /api/show ") {
+                let body = if header.starts_with("GET") {
+                    r#"{"models":[{"name":"test"}]}"#
+                } else {
+                    r#"{"capabilities":["completion"]}"#
+                };
                 let _ = write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

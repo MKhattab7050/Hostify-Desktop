@@ -336,12 +336,12 @@ async fn fake_ollama_pull_progress_done_and_cancel() {
         .unwrap()
         .to_owned();
     let invalid = engine
-        .dispatch("ai_model_pull", json!({"name":"not-in-catalog"}))
+        .dispatch("ai_model_pull", json!({"name":"http://evil.example/x"}))
         .await
         .unwrap_err();
     assert_eq!(
         serde_json::from_str::<Value>(&invalid.to_string()).unwrap()["code"],
-        "invalid_input"
+        "invalid_model_name"
     );
     let mut settings = engine.dispatch("ai_settings_get", json!({})).await.unwrap();
     for cancel in [false, true] {
@@ -573,13 +573,14 @@ async fn assistants_versions_and_eval_cases() {
     std::thread::spawn(move || {
         for (mut socket, _) in listener
             .incoming()
-            .take(2)
+            .take(4)
             .map(Result::unwrap)
             .map(|s| (s, ()))
         {
             let mut request = [0; 4096];
             let n = socket.read(&mut request).unwrap();
-            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /api/tags "));
+            let head = String::from_utf8_lossy(&request[..n]);
+            assert!(head.starts_with("GET /api/tags ") || head.starts_with("POST /api/show "));
             let body = r#"{"models":[{"name":"test"}]}"#;
             write!(
                 socket,
@@ -767,7 +768,7 @@ fn fake_ollama_scripted(replies: Vec<Vec<&str>>) -> (String, Arc<std::sync::Mute
                 }
             };
             let header = String::from_utf8_lossy(&bytes[..header_end]);
-            if header.starts_with("GET /api/tags ") {
+            if header.starts_with("GET /api/tags ") || header.starts_with("POST /api/show ") {
                 let body = r#"{"models":[{"name":"test"}]}"#;
                 let _ = write!(
                     socket,

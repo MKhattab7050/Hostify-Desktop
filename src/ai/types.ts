@@ -1,5 +1,5 @@
 /** Codes returned by the AI engine. */
-export type AiErrorCode = 'runtime_offline' | 'model_missing' | 'insufficient_memory' | 'queue_full' | 'context_overflow' | 'input_too_large' | 'timeout' | 'cancelled' | 'interrupted' | 'invalid_input' | 'not_found' | 'disabled' | 'engine_outdated' | 'internal' | 'unsupported_format' | 'file_too_large' | 'too_many_pages' | 'content_too_large' | 'extraction_failed' | 'extraction_timeout' | 'no_text' | 'encrypted_pdf' | 'duplicate' | 'unsafe_path' | 'source_unavailable';
+export type AiErrorCode = 'runtime_offline' | 'model_missing' | 'insufficient_memory' | 'queue_full' | 'context_overflow' | 'input_too_large' | 'timeout' | 'cancelled' | 'interrupted' | 'invalid_input' | 'not_found' | 'disabled' | 'engine_outdated' | 'internal' | 'unsupported_format' | 'file_too_large' | 'too_many_pages' | 'content_too_large' | 'extraction_failed' | 'extraction_timeout' | 'no_text' | 'encrypted_pdf' | 'duplicate' | 'unsafe_path' | 'source_unavailable' | 'port_in_use' | 'invalid_model_name' | 'model_not_found' | 'source_invalid_response' | 'insufficient_disk' | 'model_incompatible' | 'model_load_failed';
 export interface AiError {
     code: AiErrorCode;
     message: string;
@@ -74,6 +74,7 @@ export interface AiModels {
         paramsB?: number;
         quantization?: string;
         contextMax?: number;
+        capabilities?: ModelCapabilities;
     }[];
     loaded: {
         name: string;
@@ -137,7 +138,7 @@ export interface Conversation {
 /** Progress and terminal state of a model operation. */
 export interface AiOpEvent {
     opId: string;
-    kind: 'pull' | 'benchmark' | 'load';
+    kind: 'pull' | 'benchmark' | 'load' | 'import';
     model: string;
     state: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
     completedBytes?: number;
@@ -177,6 +178,95 @@ export type CatalogModel = CatalogEntry;
 export type Models = AiModels;
 export type Op = AiOpEvent;
 export type ChatEvent = AiChatEvent;
+
+export interface GatewayConfig {
+  enabled: boolean;
+  port: number;
+  corsOrigins: string[];
+}
+export interface GatewayStatus extends GatewayConfig {
+  state: 'stopped' | 'running' | 'failed';
+  url: string;
+  error?: { code: string; message: string } | null;
+  activeRequests: number;
+  ready: boolean;
+  runtimeReachable: boolean;
+}
+export interface ApiKey {
+  id: string;
+  name: string;
+  /** Identifies the key. The secret part is never returned after creation. */
+  prefix: string;
+  assistantIds: string[];
+  rawModels: string[];
+  ratePerMinute: number;
+  maxConcurrent: number;
+  createdAt: string;
+  expiresAt?: string | null;
+  revokedAt?: string | null;
+  lastUsedAt?: string | null;
+  replacedBy?: string | null;
+  state: 'active' | 'expired' | 'revoked';
+}
+export interface ApiKeyInput {
+  name: string;
+  assistantIds: string[];
+  rawModels?: string[];
+  expiresAt?: string | null;
+  ratePerMinute?: number;
+  maxConcurrent?: number;
+}
+export interface ApiUsageRow {
+  keyId: string;
+  day: string;
+  requests: number;
+  errors: number;
+  rejected: number;
+  /** Only what the runtime reported. */
+  outputTokens: number;
+}
+/** What a source reports about a model. Null means unknown, never zero. */
+export interface ModelInfo {
+  name: string;
+  source: 'ollama' | 'huggingface' | 'catalog';
+  /** Null until the source has been asked about this exact model. */
+  runnable: boolean | null;
+  unsupportedReason?: string | null;
+  downloadBytes?: number | null;
+  format?: string | null;
+  quantization?: string | null;
+  architecture?: string | null;
+  license?: { name: string; url?: string | null } | null;
+  gated: boolean | null;
+  revision?: string | null;
+  sourceUrl: string;
+  ggufFiles?: { name: string; bytes?: number | null }[] | null;
+  /** Filled by the engine for this computer. */
+  destination?: string | null;
+  diskFreeBytes?: number | null;
+  estRamBytes?: number | null;
+  compatibility?: CatalogEntry['compatibility'] | null;
+}
+export interface ModelCapabilities {
+  /** As declared by the runtime. Not proof of behavior. Null when the runtime reports nothing. */
+  declared: string[] | null;
+  tested: { chat?: { ok: boolean; at: string } };
+  contextLength?: number | null;
+  family?: string | null;
+  format?: string | null;
+  quantization?: string | null;
+}
+export interface EvalRun {
+  id: string;
+  assistantId: string;
+  assistantVersion: number | null;
+  model: string;
+  modelDigest?: string | null;
+  knowledgePolicy: string;
+  createdAt: string;
+  status: 'complete' | 'stopped' | 'failed';
+  results: EvalResult[];
+}
 
 export interface AssistantConfig {
   model: string;

@@ -24,6 +24,11 @@ pub struct Message {
     pub usage: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval: Option<serde_json::Value>,
+    /// The published version that answered, for replies made through the API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConversationDetail {
@@ -74,7 +79,7 @@ impl AiDatabase {
         let Some(conversation) = conversation else {
             return Ok(None);
         };
-        let mut stmt = self.0.prepare("SELECT id,role,content,created_at,status,usage FROM messages WHERE user_id=?1 AND conversation_id=?2 ORDER BY rowid")?;
+        let mut stmt = self.0.prepare("SELECT id,role,content,created_at,status,usage,assistant_version,request_id FROM messages WHERE user_id=?1 AND conversation_id=?2 ORDER BY rowid")?;
         let mut messages: Vec<Message> = stmt
             .query_map(params![user_id, id], |r| {
                 let usage: Option<String> = r.get(5)?;
@@ -86,6 +91,8 @@ impl AiDatabase {
                     status: r.get(4)?,
                     usage: usage.and_then(|v| serde_json::from_str(&v).ok()),
                     retrieval: None,
+                    assistant_version: r.get(6)?,
+                    request_id: r.get(7)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -99,6 +106,21 @@ impl AiDatabase {
     }
     pub fn set_conversation_assistant(&self, user: &str, id: &str, assistant: &str, version: i64, model: &str) -> Result<(), Error> {
         self.0.execute("UPDATE conversations SET assistant_id=?3,assistant_version=?4,model=?5 WHERE user_id=?1 AND id=?2", params![user,id,assistant,version,model])?;
+        Ok(())
+    }
+    pub fn set_conversation_external_id(&self, user: &str, id: &str, external: Option<&str>) -> Result<(), Error> {
+        self.0.execute("UPDATE conversations SET external_id=?3 WHERE user_id=?1 AND id=?2", params![user, id, external])?;
+        Ok(())
+    }
+    pub fn conversation_external_id(&self, user: &str, id: &str) -> Result<Option<String>, Error> {
+        Ok(self
+            .0
+            .query_row("SELECT external_id FROM conversations WHERE user_id=?1 AND id=?2", params![user, id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+    pub fn set_message_answered_by(&self, user: &str, message: &str, version: i64, request: &str) -> Result<(), Error> {
+        self.0.execute("UPDATE messages SET assistant_version=?3,request_id=?4 WHERE user_id=?1 AND id=?2", params![user, message, version, request])?;
         Ok(())
     }
     pub fn rename_conversation(&self, user_id: &str, id: &str, title: &str) -> Result<bool, Error> {

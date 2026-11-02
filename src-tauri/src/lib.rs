@@ -113,8 +113,8 @@ async fn save_settings(client: Client<'_>, settings: Value) -> Result<Value, Str
 }
 #[tauri::command]
 async fn pick_path(app: tauri::AppHandle, kind: String) -> Result<Option<String>, String> {
-    if !matches!(kind.as_str(), "directory" | "zip" | "knowledge") {
-        return Err("Choose a directory, ZIP file or document".into());
+    if !matches!(kind.as_str(), "directory" | "zip" | "knowledge" | "gguf") {
+        return Err("Choose a directory, ZIP file, document or model file".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let dialog = app.dialog().file();
@@ -123,6 +123,10 @@ async fn pick_path(app: tauri::AppHandle, kind: String) -> Result<Option<String>
         } else if kind == "knowledge" {
             dialog
                 .add_filter("Text, Markdown or PDF", &["txt", "md", "pdf"])
+                .blocking_pick_file()
+        } else if kind == "gguf" {
+            dialog
+                .add_filter("GGUF model", &["gguf"])
                 .blocking_pick_file()
         } else {
             dialog

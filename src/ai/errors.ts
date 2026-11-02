@@ -25,6 +25,14 @@ export function chatError(code: string): string {
         duplicate: 'This document is already in your knowledge sources.',
         unsafe_path: 'This file cannot be imported from its location. Copy it to a regular folder and try again.',
         source_unavailable: 'A selected source is unavailable. Remove it from the assistant or finish importing it.',
+        port_in_use: 'Another program is using this port. Choose a different port and try again.',
+        invalid_model_name: 'This is not a model name Hostify accepts. Use a name like llama3.2:1b or hf.co/owner/repo:Q4_K_M. Links and other registries are not accepted.',
+        model_not_found: 'The source has no model with this name. It may be private or gated.',
+        source_unavailable_network: 'The model source could not be reached. Check your connection and try again.',
+        source_invalid_response: 'The model source sent a response Hostify could not read.',
+        insufficient_disk: 'There is not enough free disk space for this download. Free some space and try again.',
+        model_incompatible: 'This model cannot chat, so it cannot be used by an assistant.',
+        model_load_failed: 'Ollama could not load this model. It was not replaced with another model.',
         internal: 'The request failed. Check Ollama and try again.',
     };
     return messages[code] ?? 'The request failed. Check Ollama and try again.';
@@ -51,7 +59,8 @@ export function requestErrorText(error: unknown): string {
 }
 const KNOWN_CODES = new Set([
     'runtime_offline', 'model_missing', 'insufficient_memory', 'queue_full', 'context_overflow', 'input_too_large',
-    'timeout', 'interrupted', 'cancelled', 'disabled', 'engine_outdated',
+    'timeout', 'interrupted', 'cancelled', 'disabled', 'engine_outdated', 'port_in_use', 'invalid_model_name',
+    'model_not_found', 'source_invalid_response', 'insufficient_disk', 'model_incompatible', 'model_load_failed',
 ]);
 const OUTDATED_TEXT = chatError('engine_outdated');
 /** Recovery text for the settings notice. Generic retry advice would mislead when the engine is too old. */

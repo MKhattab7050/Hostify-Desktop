@@ -1,8 +1,9 @@
 ﻿import { templateConfig, validateDraft } from './assistants';
 import { mockRetrieve } from './mockKnowledge';
-import type { Assistant, AssistantConfig, EvalCase, EvalResult } from './types';
+import type { Assistant, AssistantConfig, EvalCase, EvalResult, EvalRun } from './types';
 
 const pending = new Map<string, () => void>();
+const evalRuns: EvalRun[] = [];
 export function stopMockAssistant(opId: string) { pending.get(opId)?.(); }
 /** Source IDs of an assistant's published version, for the preview chat. */
 export function mockPublishedSources(id: string): string[] {
@@ -79,6 +80,7 @@ export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: 
       assistants = assistants.filter(item => item.id !== id);
       return { ok: true };
     case 'ai_eval_cases': return cases[id] ?? [];
+    case 'ai_eval_runs': return evalRuns.filter(run => run.assistantId === args.assistantId);
     case 'ai_eval_case_upsert': {
       const input = args.case as EvalCase;
       const item = { ...input, id: input.id || crypto.randomUUID() };
@@ -124,7 +126,11 @@ export function mockAssistant(cmd: string, args: Record<string, unknown>, emit: 
       const finished: EvalResult[] = [];
       pending.set(opId, () => { pending.delete(opId); emit('ai_eval', { opId, done: true, status: 'stopped', results: finished }); });
       results.forEach((result, index) => setTimeout(() => { if (pending.has(opId)) { finished.push(result); emit('ai_eval', { opId, caseId: result.caseId, index, total: results.length, result }); } }, 100 * (index + 1)));
-      setTimeout(() => { if (pending.delete(opId)) emit('ai_eval', { opId, done: true, status: 'complete', results: finished }); }, 100 * (results.length + 1));
+      setTimeout(() => {
+        if (!pending.delete(opId)) return;
+        evalRuns.unshift({ id: opId, assistantId: id, assistantVersion: typeof args.target === 'number' ? args.target : null, model: String(args.model || 'qwen2.5:0.5b'), knowledgePolicy: '{}', createdAt: now(), status: 'complete', results: finished });
+        emit('ai_eval', { opId, done: true, status: 'complete', results: finished });
+      }, 100 * (results.length + 1));
       return { opId };
     }
     default: throw { code: 'internal', message: `Preview command unavailable: ${cmd}` };
