@@ -146,7 +146,7 @@ impl AiDatabase {
                 CREATE INDEX messages_user_conversation ON messages(user_id, conversation_id);
                 CREATE TABLE operations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
                 PRAGMA user_version = 1;")?;
-        } else if version > 5 {
+        } else if version > 6 {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
         if version < 2 {
@@ -182,6 +182,15 @@ impl AiDatabase {
                 ALTER TABLE messages ADD COLUMN request_id TEXT;
                 ALTER TABLE conversations ADD COLUMN external_id TEXT;
                 PRAGMA user_version = 5;")?;
+        }
+        if version < 6 {
+            tx.execute_batch("CREATE TABLE remote_owner (id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE remote_sessions (id TEXT PRIMARY KEY, verifier BLOB NOT NULL UNIQUE, csrf_token TEXT NOT NULL, device_label TEXT NOT NULL, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, idle_expires_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT);
+                CREATE TABLE remote_login_state (id INTEGER PRIMARY KEY CHECK(id=1), window_start TEXT NOT NULL, failures INTEGER NOT NULL, locked_until TEXT);
+                CREATE TABLE remote_idempotency (user_id TEXT NOT NULL, conversation_id TEXT NOT NULL, client_message_id TEXT NOT NULL, request_id TEXT NOT NULL, user_message_id TEXT NOT NULL, assistant_message_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(user_id,conversation_id,client_message_id));
+                CREATE TABLE remote_audit (id INTEGER PRIMARY KEY, at TEXT NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL);
+                CREATE TABLE remote_activation (id INTEGER PRIMARY KEY CHECK(id=1), hostname TEXT NOT NULL, account_id TEXT NOT NULL, zone_id TEXT NOT NULL, tunnel_id TEXT, tunnel_created INTEGER NOT NULL, dns_id TEXT, dns_created INTEGER NOT NULL, ingress_set INTEGER NOT NULL, nonce TEXT NOT NULL, state TEXT NOT NULL, plan_json TEXT, verification_json TEXT, updated_at TEXT NOT NULL);
+                PRAGMA user_version = 6;")?;
         }
         tx.execute("DELETE FROM knowledge_chunks WHERE revision_id IN (SELECT id FROM knowledge_revisions WHERE status IN ('queued','extracting','indexing'))", [])?;
         tx.execute("UPDATE knowledge_revisions SET status='interrupted', error_code='interrupted', error_message='Import was interrupted. Please try again.' WHERE status IN ('queued','extracting','indexing')", [])?;
@@ -287,7 +296,7 @@ mod tests {
         {
             let db = AiDatabase::open(dir.path()).unwrap();
             db.create_conversation("owner", "c", "kept", None).unwrap();
-            db.0.execute_batch("DROP TRIGGER knowledge_chunks_ai; DROP TRIGGER knowledge_chunks_ad; DROP TRIGGER knowledge_chunks_au; DROP TABLE knowledge_fts; DROP TABLE knowledge_chunks; DROP TABLE knowledge_revisions; DROP TABLE knowledge_sources; DROP TABLE message_references; ALTER TABLE messages DROP COLUMN retrieval_json; DROP TABLE api_keys; DROP TABLE api_usage; DROP TABLE eval_runs; ALTER TABLE messages DROP COLUMN assistant_version; ALTER TABLE messages DROP COLUMN request_id; ALTER TABLE conversations DROP COLUMN external_id; PRAGMA user_version=3;").unwrap();
+            db.0.execute_batch("DROP TABLE remote_owner; DROP TABLE remote_sessions; DROP TABLE remote_login_state; DROP TABLE remote_idempotency; DROP TABLE remote_audit; DROP TABLE remote_activation; DROP TRIGGER knowledge_chunks_ai; DROP TRIGGER knowledge_chunks_ad; DROP TRIGGER knowledge_chunks_au; DROP TABLE knowledge_fts; DROP TABLE knowledge_chunks; DROP TABLE knowledge_revisions; DROP TABLE knowledge_sources; DROP TABLE message_references; ALTER TABLE messages DROP COLUMN retrieval_json; DROP TABLE api_keys; DROP TABLE api_usage; DROP TABLE eval_runs; ALTER TABLE messages DROP COLUMN assistant_version; ALTER TABLE messages DROP COLUMN request_id; ALTER TABLE conversations DROP COLUMN external_id; PRAGMA user_version=3;").unwrap();
         }
         let db = AiDatabase::open(dir.path()).unwrap();
         assert_eq!(
@@ -301,7 +310,7 @@ mod tests {
         let version: i64 =
             db.0.pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         db.0.execute(
             "INSERT INTO knowledge_sources VALUES('s','owner','name','txt','now','now',NULL)",
             [],
@@ -394,3 +403,5 @@ pub mod knowledge;
 
 pub mod api_keys;
 pub mod model_source;
+
+pub mod remote;

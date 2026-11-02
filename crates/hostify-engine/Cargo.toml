@@ -31,6 +31,12 @@ anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 windows-service = "0.7"
 windows-sys = { version = "0.59", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Console", "Win32_System_SystemServices", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+subtle = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+
+[features]
+# Plain HTTP login for the isolated browser test harness only. Never enabled in a release build.
+remote-dev = []
 
 [dev-dependencies]
 tempfile = "3"

@@ -210,5 +210,70 @@ await test('custom model, unsupported states and download confirmation', async (
   assert.equal(await p.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true);
   await p.context().close();
 });
+await test('remote access: staged setup, approval gate and honest states (mock data)', async () => {
+  const p = await open('?ai=ready');
+  await p.setViewportSize({ width: 900, height: 600 });
+  await nav(p, 'Remote access');
+  await p.getByText('Local only', { exact: true }).waitFor();
+  // Nothing looks public before activation.
+  assert.equal(await p.getByText(/^https:\/\//).count(), 0);
+  await p.getByRole('button', { name: 'Check address' }).click();
+  await p.getByText('Enter a full subdomain, such as chat.example.com.').waitFor();
+  await p.getByLabel('Address', { exact: true }).fill('chat.example.com');
+  await p.getByRole('button', { name: 'Check address' }).click();
+  await p.getByText('Planned changes, awaiting your approval').waitFor();
+  // Missing password and scope block activation.
+  await p.getByText('Set the owner password.').waitFor();
+  assert.equal(await p.getByRole('button', { name: 'Review and activate' }).isDisabled(), true);
+  await p.getByLabel('New password').fill('short');
+  await p.getByLabel('New password').blur();
+  await p.getByText('Use at least 12 characters.').waitFor();
+  await p.getByLabel('New password').fill('correct horse battery');
+  await p.getByLabel('Repeat password').fill('correct horse battery');
+  await p.getByRole('button', { name: 'Save password' }).click();
+  await p.getByRole('button', { name: 'Change password' }).waitFor();
+  await p.getByRole('switch', { name: /Allow plain chat/ }).click();
+  await p.waitForFunction(() => document.querySelector('[role=switch][aria-checked=true]'));
+  await p.getByRole('button', { name: 'Check again' }).click();
+  await p.getByRole('button', { name: 'Review and activate' }).and(p.locator(':not([disabled])')).click();
+  // The approval requires the exact hostname.
+  const dialog = p.getByRole('dialog');
+  const apply = dialog.getByRole('button', { name: 'Apply changes and activate' });
+  assert.equal(await apply.isDisabled(), true);
+  await dialog.getByLabel('Type chat.example.com to confirm').fill('chat.example.org');
+  assert.equal(await apply.isDisabled(), true);
+  await dialog.getByLabel('Type chat.example.com to confirm').fill('chat.example.com');
+  await apply.click();
+  // A running tunnel is not "active".
+  await p.getByText('Not externally verified', { exact: true }).waitFor();
+  await p.getByText('Not externally verified.', { exact: true }).waitFor();
+  assert.equal(await p.getByText('Active', { exact: true }).count(), 0);
+  await p.getByRole('button', { name: 'Turn off remote access' }).click();
+  const off = p.getByRole('dialog');
+  await off.getByText(/hosted websites and Ollama keep running/).waitFor();
+  await off.getByRole('button', { name: 'Turn off' }).click();
+  await p.getByText('Local only', { exact: true }).waitFor();
+  assert.equal(await p.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true);
+  await p.context().close();
+});
+await test('remote access: conflict blocks activation and devices can be signed out (mock data)', async () => {
+  const p = await open('?ai=ready&remote=active');
+  await nav(p, 'Remote access');
+  await p.getByText('Active', { exact: true }).waitFor();
+  await p.getByText('https://chat.example.com/v1').waitFor();
+  await p.getByRole('button', { name: 'Sign out', exact: true }).first().click();
+  const dialog = p.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Sign out' }).click();
+  await p.getByText('Chrome on Android').waitFor({ state: 'detached' });
+  await p.getByText('Edge on Windows').waitFor();
+  const local = await open('?ai=ready');
+  await nav(local, 'Remote access');
+  await local.getByLabel('Address', { exact: true }).fill('taken.example.com');
+  await local.getByRole('button', { name: 'Check address' }).click();
+  await local.getByText(/this address already has a DNS record/).waitFor();
+  assert.equal(await local.getByRole('button', { name: 'Review and activate' }).isDisabled(), true);
+  await p.context().close();
+  await local.context().close();
+});
 await browser.close();console.log(`${passed} passed`);
 

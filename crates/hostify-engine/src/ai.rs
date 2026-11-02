@@ -337,7 +337,21 @@ pub(crate) fn run_saved_turn(
     }
 }
 
+pub(crate) struct TurnClaim {
+    turns: Arc<Mutex<HashMap<(String, String), String>>>,
+    key: (String, String),
+    id: String,
+}
+impl Drop for TurnClaim {
+    fn drop(&mut self) {
+        if let Ok(mut turns) = self.turns.lock() {
+            if turns.get(&self.key) == Some(&self.id) { turns.remove(&self.key); }
+        }
+    }
+}
+
 pub struct AiService {
+    pub(crate) active_turns: Arc<Mutex<HashMap<(String, String), String>>>,
     pub(crate) root: PathBuf,
     db: tokio::sync::OnceCell<Arc<Mutex<AiDatabase>>>,
     scheduler: Mutex<Option<(u32, u32, Arc<Scheduler>)>>,
@@ -348,6 +362,7 @@ pub struct AiService {
     /// Lets the gateway hold the service without a reference cycle.
     pub(crate) me: std::sync::Weak<AiService>,
     pub(crate) gateway: Arc<crate::gateway::Gateway>,
+    pub remote: Arc<crate::remote_gateway::RemoteGateway>,
     pub(crate) source_bases: Mutex<
         Option<(hostify_ai::model_source::SourceUrl, hostify_ai::model_source::SourceUrl)>,
     >,
@@ -357,6 +372,7 @@ impl AiService {
         let root = store.root.clone();
         Arc::new_cyclic(|me| Self {
             root,
+            active_turns: Arc::new(Mutex::new(HashMap::new())),
             db: tokio::sync::OnceCell::new(),
             scheduler: Mutex::new(None),
             store,
@@ -365,8 +381,16 @@ impl AiService {
             knowledge: crate::ai_knowledge::KnowledgeOps::new(),
             me: me.clone(),
             gateway: Arc::new(crate::gateway::Gateway::new()),
+            remote: Arc::new(crate::remote_gateway::RemoteGateway::new()),
             source_bases: Mutex::new(None),
         })
+    }
+    pub(crate) fn claim_turn(&self, principal: &str, conversation: &str, request_id: &str) -> std::result::Result<TurnClaim, String> {
+        let key = (principal.to_owned(), conversation.to_owned());
+        let mut turns = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = turns.get(&key) { return Err(id.clone()); }
+        turns.insert(key.clone(), request_id.to_owned());
+        Ok(TurnClaim { turns: self.active_turns.clone(), key, id: request_id.to_owned() })
     }
     async fn database(&self) -> Result<Arc<Mutex<AiDatabase>>> {
         let root = self.root.clone();
@@ -410,7 +434,7 @@ impl AiService {
             })
             .await?;
         let (content, existing_user_id) = if let Some(id) = regenerate.as_deref() {
-            let messages = conversation["messages"].as_array().expect("conversation messages");
+            let messages = conversation["messages"].as_array().ok_or_else(|| error("internal", "Conversation messages unavailable"))?;
             let index = messages.iter().position(|m| m["id"] == id)
                 .ok_or_else(|| error("not_found", "Message not found"))?;
             if index + 1 != messages.len() || messages[index]["role"] != "assistant" {
@@ -470,6 +494,7 @@ impl AiService {
                 .map_err(|e| error(e.code, e.message))?;
         }
         let op_id = uuid::Uuid::new_v4().to_string();
+        let claim = self.claim_turn("owner", &conversation_id, &op_id).map_err(|_| error("conversation_busy", "Conversation is busy"))?;
         let user_id = existing_user_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let assistant_id = uuid::Uuid::new_v4().to_string();
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -529,6 +554,7 @@ impl AiService {
         let task_aid = assistant_id.clone();
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
+            let _claim = claim;
             let mut pending = String::new();
             let mut last = std::time::Instant::now() - Duration::from_millis(50);
             let emit_delta = |delta: &str| {
@@ -616,7 +642,7 @@ impl AiService {
             })
             .await?;
         Ok((
-            data["version"].as_i64().unwrap(),
+            data["version"].as_i64().ok_or_else(|| error("internal", "Assistant version unavailable"))?,
             serde_json::from_value(data["config"].clone()).map_err(|e| error("internal", e))?,
         ))
     }
@@ -642,7 +668,7 @@ impl AiService {
                 )),
             ));
         }
-        let (concurrent, queued, scheduler) = current.as_ref().unwrap();
+        let (concurrent, queued, scheduler) = current.as_ref().ok_or_else(|| error("internal", "Scheduler unavailable"))?;
         if ops.len() >= (*concurrent + *queued) as usize {
             return Err(error("queue_full", "Queue is full"));
         }
@@ -1115,6 +1141,7 @@ impl AiService {
                 self.gateway_restore().await;
             } else {
                 self.gateway.stop().await;
+                self.remote.stop().await;
             }
             return Ok(saved);
         }

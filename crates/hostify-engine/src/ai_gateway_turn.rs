@@ -62,7 +62,7 @@ pub fn public_error(code: &str) -> Value {
 }
 
 /// Reference fields for API callers. Internal source and revision IDs stay inside Hostify.
-fn references(retrieval: Option<&Value>) -> Value {
+pub(crate) fn references(retrieval: Option<&Value>) -> Value {
     let passages = retrieval.and_then(|r| r["passages"].as_array());
     json!(passages.into_iter().flatten().map(|p| json!({
         "label":p["label"],"sourceName":p["sourceName"],"revisionNumber":p["revisionNumber"],"page":p.get("page"),
@@ -96,7 +96,7 @@ impl AiService {
     }
 
     /// The current published version, resolved once per request. Never falls back to plain chat.
-    async fn published(&self, assistant: &str) -> Result<(i64, AssistantConfig)> {
+    pub(crate) async fn published(&self, assistant: &str) -> Result<(i64, AssistantConfig)> {
         self.assistant_config(assistant.to_owned(), Value::Null)
             .await
             .map_err(|e| {
@@ -276,6 +276,7 @@ impl AiService {
             config.prompt_chars(),
         )
         .map_err(|e| error(e.code, e.message))?;
+        let claim = self.claim_turn(&key.principal, conversation, request_id).map_err(|_| error("conversation_busy", "Conversation is busy"))?;
         let op = uuid::Uuid::new_v4().to_string();
         let scheduler = self.admit(&settings, &op, &cancel)?;
         let (user_message, reply) = (
@@ -322,6 +323,7 @@ impl AiService {
             request_id.to_owned(),
         );
         tokio::task::spawn_blocking(move || {
+            let _claim = claim;
             let (delta_tx, delta_cancel) = (tx.clone(), cancel.clone());
             let turn = run_saved_turn(
                 &root,

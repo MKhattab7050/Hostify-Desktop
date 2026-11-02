@@ -1,5 +1,5 @@
 ﻿import { create } from 'zustand';
-import { call, onAiChat, onAiOp } from './api';
+import { call, onAiChat, onAiConversationChanged, onAiOp } from './api';
 import { errorText, requestErrorText } from './errors';
 import type { Settings, Status, Hardware, CatalogModel, Models, Conversation, ConversationSummary, Op } from './types';
 export type Page = 'overview' | 'chat' | 'models' | 'assistants' | 'knowledge' | 'api' | 'remote' | 'activity' | 'settings';
@@ -84,6 +84,11 @@ export const useAi = create<State>((set, get) => ({
         if (get().booted)
             return;
         set({ booted: true });
+        await onAiConversationChanged(({ conversationId }) => {
+            void get().refresh(['conversations']);
+            if (get().conversation?.id === conversationId)
+                void get().open(conversationId);
+        });
         await onAiOp((op) => {
             set((state) => ({ ops: { ...state.ops, [op.opId]: op } }));
             if (op.state === 'done')

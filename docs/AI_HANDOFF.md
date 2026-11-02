@@ -1,5 +1,29 @@
 # Hostify AI: handoff (2026-11-02)
 
+## Latest continuation: M5 integration (2026-11-02)
+
+Continued Claude's interrupted M5 implementation. Existing uncommitted work was preserved. The temporary `codex-m5-r4.md` task file referenced by Claude no longer exists; the checked-in M5 coordination contract was used instead.
+
+Added desktop-only `ai_remote_*` dispatch, password/session administration, configuration validation, status/audit reporting, startup recovery and AI-disable connector shutdown. Added a dedicated RemoteHost adapter and `ai-remote:<UUID>` supervisor workers isolated from website tunnels. Remote planning reads Cloudflare only; activation requires matching unexpired plan ID/hash and hostname confirmation. Cleanup checks journal ownership and current DNS identity. Restart recovery restores only saved activation resources and clears previous verification evidence. None of these operations have been invoked against real Cloudflare in this continuation.
+
+Integrated desktop conversation-change events and remote browser refresh/reconnect behavior, per-message live fallback/handoff labels, signout cleanup, bounded SSE buffering, and a backend example at `examples/ai-remote/`. Remote stop now cancels API-key work on the remote listener as well as web-session work. Password verification rechecks the owner hash before creating a session, preventing an old password verification from minting a session after a concurrent password change.
+
+Final focused review found two more lifecycle races and they were corrected: web inference tokens are children of the exact listener-lifetime token, so requests admitted concurrently with stop cannot outlive remote shutdown; login replacement and session-cap eviction now cancel turns belonging to the sessions revoked by that transaction. A separate read-only review confirmed the wiring, but no runtime race tests were run.
+
+Verification performed here: `cargo check -p hostify-engine --offline -j 2`, remote web build, desktop frontend build/TypeScript, lint, and example syntax check passed. **No tests were run**, preserving the user's prior instruction to stop tests and build. This is not evidence that login/session security, streaming, revocation, tunnel rollback or restart recovery work at runtime. A release installer build is recorded below once complete; it is not installed automatically.
+
+**Final packaging passed:** `npm.cmd run tauri build` completed after rebuilding the engine with the final listener-lifetime and implicit-revocation fixes. Installer: `D:\Hostify-Build\rc-target\release\bundle\nsis\Hostify_2.0.0-rc.1_x64-setup.exe` (6,078,846 bytes). SHA-256: `FDADBC821D0DDD526BD934CF3E4225B0A0CDE92DADAF01A0CE1542E1E87F8161`. The built engine and sidecar resource hashes match: `32F0EDD3C2656B6311E407969A937F791F3F3AFEB9C75A4CA85AF3B73186BA23`. No installer was executed. Existing unused-import and frontend chunk-size warnings remain. Final encoding and remote-bundle forbidden-string scans were clean; diff whitespace check passed.
+
+Important limitations before public use:
+- Remote verification is public DNS and validated HTTPS **from this PC**, not an independent external-network probe. Reports explicitly record that scope.
+- Structured handoff/fallback results are not persisted with saved messages; browser labels are retained only for the live session and disappear on full reload.
+- API `hosting_priority` remains a setting without OS-level priority enforcement.
+- Multi-account Cloudflare tokens fail closed; use an appropriately scoped account token.
+- A crash between Cloudflare resource creation and saving the returned ID can leave an unowned resource requiring manual inspection. Code refuses to guess ownership or delete conflicting resources.
+- No real DNS, tunnel, exposure, model download, app/engine stop, installer execution, commit or push was performed. Existing installed binaries do not contain these changes.
+
+Next: review and run isolated security/behavior tests when the user allows them, then coordinate an installed-desktop check. Real remote activation and public verification require explicit user approval of an exact plan.
+
 Branch `feature/windows-audit-fixes`. All Milestone 2 work below is committed on this branch; nothing has been pushed.
 Read with: `docs/AI_COORDINATION.md` (contract + log), `docs/AI_ARCHITECTURE.md` (module map + feature matrix), `docs/AI_API.md` (IPC as implemented).
 

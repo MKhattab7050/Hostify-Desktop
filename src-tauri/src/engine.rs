@@ -31,6 +31,7 @@ fn is_forwarded_event(event: &str) -> bool {
             | "ai_op"
             | "ai_eval"
             | "ai_knowledge"
+            | "ai_conversation_changed"
     )
 }
 

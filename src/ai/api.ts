@@ -12,6 +12,7 @@ export async function call<T>(cmd: string, args?: Record<string, unknown>): Prom
 export function subscribe<T>(event: string, cb: (data: T) => void): Promise<() => void> {
     return isTauri ? listen(event, cb) : Promise.resolve(mockListen(event, cb));
 }
+export const onAiConversationChanged = (cb: (event: { conversationId: string }) => void) => subscribe('ai_conversation_changed', cb);
 export const aiStatus = () => call<AiStatus>('ai_status');
 export const aiHardware = () => call<AiHardware>('ai_hardware');
 export const aiCatalog = () => call<CatalogEntry[]>('ai_catalog');
@@ -99,6 +100,18 @@ export const aiApiKeyCreate = (input: import('./types').ApiKeyInput) => call<{ k
 export const aiApiKeyRevoke = (id: string) => call<import('./types').ApiKey>('ai_api_key_revoke', { id });
 export const aiApiKeyRotate = (id: string, graceSeconds?: number) => call<{ key: import('./types').ApiKey; secret: string }>('ai_api_key_rotate', { id, graceSeconds });
 export const aiApiUsage = (days = 30) => call<import('./types').ApiUsageRow[]>('ai_api_usage', { days });
+export const aiRemoteStatus = () => call<import('./types').RemoteStatus>('ai_remote_status');
+export const aiRemoteOwnerSet = (password: string) => call<{ ok: boolean }>('ai_remote_owner_set', { password });
+export const aiRemoteConfigure = (config: { port?: number; webAssistantIds?: string[]; plainChat?: boolean }) => call<import('./types').RemoteStatus>('ai_remote_configure', config);
+export const aiRemoteSessions = () => call<import('./types').RemoteSession[]>('ai_remote_sessions');
+export const aiRemoteSessionRevoke = (id: string) => call<{ ok: boolean }>('ai_remote_session_revoke', { id });
+export const aiRemoteSessionsRevokeAll = () => call<{ ok: boolean }>('ai_remote_sessions_revoke_all');
+export const aiRemoteLoginUnlock = () => call<{ ok: boolean }>('ai_remote_login_unlock');
+export const aiRemotePlan = (hostname: string) => call<import('./types').RemotePlan>('ai_remote_plan', { hostname });
+export const aiRemoteActivate = (planId: string, planHash: string, confirmHostname: string) => call<import('./types').RemoteStatus>('ai_remote_activate', { planId, planHash, confirmHostname });
+export const aiRemoteVerify = () => call<import('./types').RemoteStatus>('ai_remote_verify');
+export const aiRemoteDisable = (cleanup: boolean) => call<import('./types').RemoteStatus>('ai_remote_disable', { cleanup });
+export const aiRemoteAudit = (limit = 50) => call<import('./types').RemoteAuditEvent[]>('ai_remote_audit', { limit });
 export const aiEvalRuns = (assistantId: string) => call<import('./types').EvalRun[]>('ai_eval_runs', { assistantId });
 
 export const aiAssistants = () => call<import('./types').Assistant[]>('ai_assistants');

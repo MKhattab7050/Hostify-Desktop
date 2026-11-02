@@ -1,6 +1,7 @@
 ﻿import { mockAssistant, mockPublishedSources, stopMockAssistant } from './mockAssistants';
 import { mockGateway } from './mockGateway';
 import { mockKnowledge, mockRetrieve } from './mockKnowledge';
+import { mockRemote } from './mockRemote';
 import catalogData from './catalog.json' with { type: 'json' };
 import type { Settings, Status, Hardware, CatalogModel, Models, Conversation, Op, ChatEvent } from './types';
 const mode = new URLSearchParams(typeof location === 'undefined' ? '' : location.search).get('ai');
@@ -36,6 +37,7 @@ export async function mock<T>(cmd: string, args: Record<string, unknown> = {}): 
     let result: unknown;
     if (mode === 'offline' && !['ai_settings_get', 'ai_settings_set'].includes(cmd))
         throw { code: 'runtime_offline', message: 'Preview runtime is offline.' };
+    if (cmd.startsWith('ai_remote_')) return structuredClone(mockRemote(cmd, args)) as T;
     if (cmd.startsWith('ai_knowledge_')) return structuredClone(mockKnowledge(cmd, args, emit)) as T;
     if (cmd.startsWith('ai_gateway_') || cmd.startsWith('ai_api_') || cmd === 'ai_model_inspect' || cmd === 'ai_model_search') return structuredClone(mockGateway(cmd, args)) as T;
     if (cmd === 'ai_model_import') {

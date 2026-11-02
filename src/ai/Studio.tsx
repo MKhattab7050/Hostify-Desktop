@@ -9,6 +9,7 @@ import { Knowledge } from './pages/Knowledge';
 import { Later } from './pages/Later';
 import { Models } from './pages/Models';
 import { Overview } from './pages/Overview';
+import { RemotePage } from './pages/Remote';
 import { SettingsPage } from './pages/Settings';
 import { useAi } from './store';
 
@@ -41,6 +42,7 @@ export function Studio() {
             : page === 'assistants' ? <Assistants />
             : page === 'knowledge' ? <Knowledge />
             : page === 'api' ? <Integrations />
+            : page === 'remote' ? <RemotePage />
             : page === 'settings' ? <SettingsPage />
               : <Later page={page} />}
     </div>

@@ -1,5 +1,13 @@
 # Hostify AI API implementation status
 
+## M5 desktop and remote integration (2026-11-02)
+
+Desktop pipe dispatch now implements `ai_remote_status`, `ai_remote_owner_set`, `ai_remote_configure`, `ai_remote_sessions`, `ai_remote_session_revoke`, `ai_remote_sessions_revoke_all`, `ai_remote_login_unlock`, `ai_remote_audit`, `ai_remote_plan`, `ai_remote_activate`, `ai_remote_verify` and `ai_remote_disable`. HTTP listeners never route these administration methods. Configuration, planning and lifecycle mutations are serialized by the engine operations lock. Status and revocation remain available with AI disabled.
+
+The full web route/session/turn contract is in `AI_COORDINATION.md` under Milestone 5. Web turns survive browser disconnect and are recovered through saved conversation polling; API-key disconnect cancellation retains the M4 policy. Desktop shells receive `ai_conversation_changed` after web turn start/end. Remote shutdown cancels only that listener's web/API work, not the local API gateway or hosted sites.
+
+Planning makes read-only Cloudflare requests and returns exact changes plus expiry/hash. Activation revalidates before mutation and requires plan ID/hash and confirmed hostname. Verification reports `scope: from_this_pc` and `independentExternalNetwork: false`; it must not be represented as a successful probe from another network. No actual public activation or runtime behavior was verified in the integration continuation; builds/compile only, tests stopped at user request. See `examples/ai-remote/README.md` for the backend example.
+
 Everything here is implemented in the engine and covered by automated tests against a local fake Ollama. Most of it has also run against a real model through the engine (`crates/hostify-engine/tests/ai_live.rs`); handoff and fallback markers and the desktop UI have not.
 
 The Tauri `ai_invoke` command forwards `ai_*` calls to the engine. Pushed events reach the UI only if they are listed in `is_forwarded_event` in `src-tauri/src/engine.rs`; `ai_chat`, `ai_op` and `ai_eval` are listed.

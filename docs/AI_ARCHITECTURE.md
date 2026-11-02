@@ -1,6 +1,14 @@
 ﻿# Hostify AI architecture and verification baseline
 
-This document describes the intended boundaries and the current partial implementation, not a claim that Milestone 1 is complete. Ollama is not installed on this PC; no real model has been run. The binding IPC proposal is in [AI_COORDINATION.md](AI_COORDINATION.md).
+This document includes historical baseline entries below; use the latest [AI_HANDOFF.md](AI_HANDOFF.md) for current verification evidence. Ollama and a small model have been exercised through the engine. M5 remote integration is compile/build checked only, not runtime-verified. The binding IPC contract is in [AI_COORDINATION.md](AI_COORDINATION.md).
+
+## M5 remote integration modules
+
+`remote_gateway.rs` provides the separate loopback-bound HTTP origin, secure browser sessions, CSRF, bounded login hashing and web/API routing. `ai_remote_turn.rs` runs owner-scoped web turns with duplicate protection, shared conversation admission and disconnect survival. `ai_remote_admin.rs` handles desktop-only configuration, password reset, revocation, status and lifecycle dispatch. `remote_host.rs` adapts Engine credentials and supervision to `remote_tunnel.rs`, whose plan/activate/disable/verify/recover flow journals ownership and fails closed on conflicting resources. Supervisor workers use `ai-remote:` rather than website `tunnel:` keys.
+
+The remote browser bundle is built separately into `dist-remote` and embedded by the engine build script. It does not import desktop IPC. AI disablement stops the remote origin and dedicated connector without modifying DNS; startup recovery reuses only previously saved activation resources and requires fresh verification.
+
+No real activation, DNS changes, public exposure or runtime security verification occurred in this continuation. Public checks are scoped to this PC, not an independent network. Behavioral/security tests were not run at the user's instruction. See the latest handoff for limitations and installer status.
 
 ## Module map
 

@@ -192,6 +192,59 @@ export interface GatewayStatus extends GatewayConfig {
   ready: boolean;
   runtimeReachable: boolean;
 }
+export type RemoteState = 'disabled' | 'local_only' | 'prepared' | 'activating' | 'unverified' | 'active' | 'disabling' | 'error';
+export interface RemoteStatus {
+  state: RemoteState;
+  ownerSet: boolean;
+  hostname: string | null;
+  /** Only in unverified or active. */
+  publicUrl: string | null;
+  apiBaseUrl: string | null;
+  port: number;
+  webAssistantIds: string[];
+  plainChat: boolean;
+  listenerRunning: boolean;
+  connectorConnected: boolean | null;
+  webAssetsPresent: boolean;
+  activeSessions: number;
+  activeRequests: number;
+  loginLocked: boolean;
+  verification: {
+    verifiedAt: string | null;
+    lastCheckedAt: string | null;
+    checks: { name: string; passed: boolean; detail: string }[];
+  } | null;
+  ownedResources: { tunnelId?: string; tunnelCreated: boolean; dnsId?: string; dnsCreated: boolean } | null;
+  error: { code: string; message: string } | null;
+}
+export interface RemotePlan {
+  planId: string;
+  planHash: string;
+  hostname: string;
+  expiresAt: string;
+  account: { name: string };
+  zone: { name: string };
+  tunnel: { name: string; action: 'create' | 'reuse_owned' | 'conflict' };
+  ingress: { service: string };
+  dns: { action: 'create' | 'reuse' | 'update_own' | 'conflict'; existing?: { kind: string; content: string } };
+  auth: string;
+  exposure: { reachable: string[]; private: string[] };
+  cleanup: string[];
+  blockers: { code: string; message: string }[];
+}
+export interface RemoteSession {
+  id: string;
+  deviceLabel: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+}
+export interface RemoteAuditEvent {
+  id: number;
+  at: string;
+  event: string;
+  detail: string;
+}
 export interface ApiKey {
   id: string;
   name: string;

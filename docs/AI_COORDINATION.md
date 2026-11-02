@@ -1,4 +1,4 @@
-# Hostify AI (AI Studio): coordination and contracts
+﻿# Hostify AI (AI Studio): coordination and contracts
 
 Status: Milestone 0/1 started 2026-11-01. Branch: `feature/windows-audit-fixes` (redesign work is still uncommitted underneath).
 
@@ -59,10 +59,10 @@ invalid_input | not_found | disabled | internal`.
 
 | Method | Params | Result |
 |---|---|---|
-| `ai_status` | – | `{ enabled, runtime: { kind: "ollama", ownership: "external"\|"managed"\|"none", reachable, version?, baseUrl, error? }, queue: { running, waiting, maxConcurrent, queueMax }, checkedAt }` |
-| `ai_hardware` | – | `{ os, arch, cpuName?, cpuCores?, ramTotalBytes, ramAvailableBytes, gpus: [{ name, vramBytes: number\|null, source }], diskFreeBytes, diskPath, checkedAt, notes: string[] }` (unknown = null, never guessed) |
-| `ai_catalog` | – | `[{ id /* exact Ollama library tag */, name, purpose, paramsB?, quantization?, downloadBytes?, contextMax?, languages?, license: { name, url, commercialNote }, estRamBytes?, compatibility: { verdict: "fits"\|"tight"\|"unlikely"\|"unknown", reasons: string[] }, installed }]` from a JSON file shipped with the app (`crates/hostify-ai/catalog.json`), every entry with a `sourceUrl`; values that aren't documented upstream are omitted, not invented |
-| `ai_models` | – | `{ installed: [{ name, sizeBytes, modifiedAt, family?, paramsB?, quantization?, contextMax? }], loaded: [{ name, sizeBytes, vramBytes?, expiresAt? }], defaultModel? }` |
+| `ai_status` | â€“ | `{ enabled, runtime: { kind: "ollama", ownership: "external"\|"managed"\|"none", reachable, version?, baseUrl, error? }, queue: { running, waiting, maxConcurrent, queueMax }, checkedAt }` |
+| `ai_hardware` | â€“ | `{ os, arch, cpuName?, cpuCores?, ramTotalBytes, ramAvailableBytes, gpus: [{ name, vramBytes: number\|null, source }], diskFreeBytes, diskPath, checkedAt, notes: string[] }` (unknown = null, never guessed) |
+| `ai_catalog` | â€“ | `[{ id /* exact Ollama library tag */, name, purpose, paramsB?, quantization?, downloadBytes?, contextMax?, languages?, license: { name, url, commercialNote }, estRamBytes?, compatibility: { verdict: "fits"\|"tight"\|"unlikely"\|"unknown", reasons: string[] }, installed }]` from a JSON file shipped with the app (`crates/hostify-ai/catalog.json`), every entry with a `sourceUrl`; values that aren't documented upstream are omitted, not invented |
+| `ai_models` | â€“ | `{ installed: [{ name, sizeBytes, modifiedAt, family?, paramsB?, quantization?, contextMax? }], loaded: [{ name, sizeBytes, vramBytes?, expiresAt? }], defaultModel? }` |
 | `ai_model_pull` | `{ name }` (must be in catalog or a valid tag the user typed and confirmed) | `{ opId }` then events |
 | `ai_model_delete` | `{ name, confirmName }` | `{ deleted: true }` |
 | `ai_model_load` / `ai_model_unload` | `{ name }` | `{ ok: true }` |
@@ -136,7 +136,7 @@ If job A must change the contract, it edits the table above and notes it in the 
 * 2026-11-01 Codex job AI-B2: revised AI Studio chat layout, responsive workspace switch, catalog preview and overview steps; refreshed all 16 ai-shots screenshots. Verification: npm.cmd run lint passed; npm.cmd run build passed (Vite chunk-size warning); npm.cmd run test:unit passed 24 tests; npm.cmd run test:ui passed 12 hosting and 5 AI checks. Browser preview uses mock data; real inference remains unverified.
 * 2026-11-01 Codex AI-A4: partial work only: fixed loopback connect-timeout classification and added a slow-response test. Engine service, IPC, events, shell forwarding, operation lifecycle and requested pipe integration tests remain unimplemented. Offline verification: hostify-ai 19 passed; combined clippy failed on 26 existing hostify-core diagnostics before engine checking; engine tests 64 passed, 1 failed with DPAPI OS error 2, 22 ignored, then 64 passed, 22 ignored, 1 filtered on the permitted rerun; desktop check passed. No Ollama or model used.
 
-* 2026-11-01 Codex AI frontend refactor: partial; separated page modules, expanded contract and typed API, rewrote the store, mirrored the catalog, removed the repeated preview label, and corrected Generating… and a replaced punctuation character. The page JSX and mock still need conventional formatting and the requested individual component extraction; the markdown file remains .ts. npm.cmd run lint and build passed (Vite chunk-size warning); test:unit passed 24; test:ui passed 12 hosting and 5 AI checks on a standalone rerun. A concurrent screenshot/test run first failed one hosting focus test (11 passed, 1 failed); the standalone rerun passed. Regenerated all 16 ai-shots using preview data; real inference remains unverified.
+* 2026-11-01 Codex AI frontend refactor: partial; separated page modules, expanded contract and typed API, rewrote the store, mirrored the catalog, removed the repeated preview label, and corrected Generatingâ€¦ and a replaced punctuation character. The page JSX and mock still need conventional formatting and the requested individual component extraction; the markdown file remains .ts. npm.cmd run lint and build passed (Vite chunk-size warning); test:unit passed 24; test:ui passed 12 hosting and 5 AI checks on a standalone rerun. A concurrent screenshot/test run first failed one hosting focus test (11 passed, 1 failed); the standalone rerun passed. Regenerated all 16 ai-shots using preview data; real inference remains unverified.
 
 * 2026-11-01 Codex AI-A5: added lazy AI engine dispatch for status, hardware, catalog, models, settings and owner conversations, plus the guarded Tauri ai_invoke bridge, 30-second AI timeout and pipe round-trip coverage. Offline verification: hostify-ai 19 passed; ai_pipe 1 passed; full engine 65 passed, 1 failed (known DPAPI OS error 2), 22 ignored; permitted filtered rerun 65 passed, 22 ignored, 1 filtered; desktop check passed. No Ollama or model used. Existing frontend still calls individual AI commands and requires separate migration to ai_invoke; chat and operation/event wiring remain outside AI-A5.
 
@@ -389,6 +389,202 @@ Codex writes no Arabic. Claude writes Arabic tests and copy.
 
 * 2026-11-02 Claude: wrote this contract before the code and added the crates. Direct collaboration means launching Codex as a subagent through `codex:codex-rescue`; there is no live back-and-forth.
 
+## Milestone 5 contract: secure remote chat and remote API (Claude, 2026-11-02)
+
+Binding for both agents. A change needs an edit here and a Log line. Do not commit. Nothing in this milestone may touch real DNS, real tunnels or a public listener. Activation code runs only against a fake Cloudflare server and a fake connector until the user approves in writing.
+
+### Prerequisite check (M5.0, by reading code and the M4 test run)
+
+| Prerequisite | Result |
+|---|---|
+| Key auth, scopes, raw-model denial | Holds. Reused as is. |
+| Streaming and non-streaming API | Holds. One real-model test exists (`live_gateway_customer_support`). |
+| Published-assistant and knowledge isolation | Holds. |
+| Conversation ownership | Holds per principal. A foreign ID is `not_found`. |
+| Per-key rate and concurrency, global admission | Holds. **Gap G1:** nothing limits unauthenticated requests. |
+| Cancellation and timeouts | Holds for API requests. |
+| Secret storage | Holds: key verifiers only, tokens in the credential store. |
+| Loopback-only listener | Holds, and stays that way. The Host check is loopback-only by design. |
+
+Further gaps M5 must close: **G2** no guard against two turns in one conversation (messages interleave). **G3** no duplicate-send protection. **G4** `send_chat`, `assistant_config` and `admit` contain `unwrap`/`expect`; release builds abort on panic, so replace them with coded errors. **G5** the desktop does not notice a turn made elsewhere. **G6** `hosting_priority` is stored but no code reads it: not fixed here, and it must be reported as a limitation, not described as enforced.
+
+### Identity decision
+
+**One local owner account with server-side sessions.** Not Cloudflare Access, because it would add an external account dependency and could not be tested offline. There is exactly one authentication system for browsers. Identity is established only at `POST /web/api/login` by password, and it maps to the existing local principal `owner`, so the phone sees the same conversations as the desktop. API clients use existing scoped keys and their `apikey:<id>` principals. No request field, header or cookie can name a user. `X-Forwarded-*`, `Forwarded`, `Cf-Access-*` and similar headers are **never** an identity source. A request from loopback gets no extra trust, because `cloudflared` is itself a local process.
+
+Recovery: the owner sets a new password in the desktop app, which is the local trust boundary. That revokes every session and clears login lockouts. There is no email reset.
+
+### Threat model
+
+| Threat | Control |
+|---|---|
+| Anonymous public access | Every data route needs a session or key. Public: login, static assets, `/healthz`, verification marker. |
+| Credential theft | Argon2id PHC hash. Session tokens 256-bit random, stored as SHA-256. HttpOnly cookie. Device list and revocation. |
+| Brute-force login | Per-client and global failure limits, bounded hashing concurrency (below). |
+| CSRF | SameSite=Strict, required exact `Origin`, required `X-Hostify-CSRF` bound to the session, JSON-only bodies. |
+| XSS | CSP without inline script, `SafeMarkdown` without raw HTML, no secret readable by script. |
+| Host-header attack, DNS rebinding | Exact `Host` allowlist, else `421 invalid_host`. Absolute URLs come from configuration, never from request headers. |
+| Forged proxy headers | Identity ignores them. `Cf-Connecting-IP` only selects a rate-limit bucket; the global bucket always counts, so forging it gains nothing. |
+| Cross-conversation access | Every query filters by principal. Foreign ID is `not_found`. |
+| SSRF | No route takes a URL. Nothing fetches a caller-supplied address. |
+| Oversized or slow requests | Body limits, 10 s header and body reads, 64 connections. |
+| Streaming exhaustion | Per-session concurrency, bounded channel, global admission, request timeout. |
+| Prompt injection | Model output authorizes nothing; there are no tools. Model behavior is not a security boundary. |
+| Accidental admin exposure | Route allowlist. No `ai_*` dispatch, pipe, model management or Ollama proxy exists on this listener. A static test asserts it. |
+
+### Remote listener (`crates/hostify-engine/src/remote_gateway.rs`)
+
+Separate from the M4 gateway, which keeps its loopback Host check. Binds `127.0.0.1` only, default port 18435, and has no bind-address setting. It runs only while remote access is active. A failure records state and never affects the engine, local chat, the M4 gateway or sites.
+
+Checks before routing, in order: exact `Host` equal to the configured hostname (`421`); then the route allowlist. Every response gets `X-Request-Id`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`. HTML also gets `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. Non-dev responses also get `Strict-Transport-Security: max-age=86400` (no `includeSubDomains`: other hosts in the user's zone are not ours). API responses get `Cache-Control: no-store`.
+
+| Route | Auth | Notes |
+|---|---|---|
+| `GET /`, `GET /assets/*`, `GET /manifest.webmanifest` | none | Compiled-in table only, exact match. No filesystem path is ever built from a request. Missing bundle: `503 web_assets_missing`. |
+| `GET /healthz` | none | `{"status":"ok"}` only. There is no `/readyz` here. |
+| `GET /.well-known/hostify-remote/{nonce}` | none | Body is the nonce only when it matches this activation, else 404. Proves the request reached this instance. |
+| `POST /web/api/login` | none | `{password}`, 4 KiB limit. Requires exact `Origin`. Any incoming cookie is ignored and its session revoked. Returns `{csrfToken, session}` and sets the cookie. |
+| `POST /web/api/logout` | session + CSRF | Revokes this session and expires the cookie. |
+| `GET /web/api/session` | session | `{csrfToken, session, limits}`. |
+| `GET /web/api/sessions` | session | Device list, marks `current`. |
+| `POST /web/api/sessions/{id}/revoke`, `POST /web/api/sessions/revoke-all` | session + CSRF | Cancels that session's running turns immediately. |
+| `GET /web/api/assistants` | session | Published assistants in `RemoteConfig.webAssistantIds` only: `{id,name,description,publishedVersion}`. No instructions. |
+| `GET /web/api/conversations?query=&limit=` | session | Principal `owner`, limit at most 100. |
+| `POST /web/api/conversations` | session + CSRF | `{assistantId?, title?}` |
+| `GET /web/api/conversations/{id}` | session | The latest 200 messages, `truncated`, `canSend`, `activeRequestId`. `canSend` is false with `sendBlockedReason` when the assistant is outside scope or unpublished. |
+| `POST /web/api/conversations/{id}/messages` | session + CSRF | `{content, clientMessageId, regenerateMessageId?}`, 256 KiB limit. SSE, same events as native API. |
+| `POST /web/api/requests/{id}/cancel` | session + CSRF | Owner's web turns only. |
+| `/v1/*` | API key | The M4 route function, unchanged. `/healthz` and `/readyz` are not reachable through it here. Any request carrying `Origin` gets `403 origin_not_allowed`: keys do not belong in a browser, and there is no CORS on this listener. |
+
+Everything else, including `/api/*`, `/ai_*`, `/web/api/keys` and `/web/api/models`, is `404 not_found`. Web browsers cannot create keys, change settings, delete or export conversations, or manage models. Delete and export stay on the desktop in this milestone.
+
+Web error envelope is the M4 one. New codes: `invalid_credentials` 401, `session_required` 401, `csrf_failed` 403, `login_limited` 429, `login_busy` 429, `too_many_requests` 429, `session_busy` 429, `conversation_busy` 409, `web_assets_missing` 503, `not_permitted` 403, `remote_disabled` 503.
+
+### Cookies, sessions and login
+
+* Cookie `__Host-hostify_session`; `Secure; HttpOnly; SameSite=Strict; Path=/`, no `Domain`, `Max-Age` set to the absolute expiry. Value is 32 random bytes in base64url, never in a URL or log.
+* Lifetime: 30 days absolute, 7 days idle. `last_seen_at` is written at most once a minute. At most 20 live sessions; a new login revokes the least recently seen.
+* CSRF token: 32 random bytes per session, stored with the session, compared with `subtle`. State-changing routes also require `Origin` exactly `https://<hostname>` and `Content-Type: application/json`.
+* Device label: a short label derived from `User-Agent` such as "Chrome on Android", at most 80 characters. The raw User-Agent and IP addresses are not stored.
+* Password: 12 to 1024 bytes, enforced server side. Argon2id m=19456 KiB, t=2, p=1, PHC string. Verification runs on a blocking thread under a semaphore of 2 (`429 login_busy` when full).
+* Limits: per client 5 failures then 15 minutes; global 20 failures in 15 minutes then 15 minutes for everyone, persisted across restart. Existing sessions keep working during a lock, and the desktop can clear it. Trade-off, stated in the UI: an attacker who knows the URL can keep new logins locked out. Per-client state is at most 1024 entries, oldest evicted.
+* Unauthenticated budget: 120 requests a minute in total across `/web/api/*` and failed `/v1` auth, then `429 too_many_requests` with `Retry-After`. Static assets are exempt. This closes G1.
+* Dev HTTP exception: `RemoteOptions.dev_http` exists only under Cargo feature `remote-dev`, used only by `crates/hostify-engine/examples/remote_dev.rs`. It uses cookie `hostify_dev_session` without `Secure`, and only when the Host is loopback. No setting, IPC method or environment variable can enable it in a normal build. Test: the release feature set has no such path.
+
+### Turns (`crates/hostify-engine/src/ai_remote_turn.rs`)
+
+* Principal `owner`. Assistant must be published and in `webAssistantIds`, else `403 not_permitted`. A plain conversation may send only when `plainChat` is true; it uses the server's `defaultModel`, and a client cannot name a model. A stored assistant that is deleted or unpublished blocks the send and never falls back to plain chat.
+* **One turn per conversation (G2):** `AiService.active_turns` maps `(principal, conversationId)` to the request ID. Web, desktop `send_chat`, and `gateway_send` all claim it, released by a guard. A second send gets `409 conversation_busy` with `activeRequestId`. The desktop shows this as a normal error.
+* **Duplicate sends (G3):** `clientMessageId` is a required UUID. Table `remote_idempotency` is written in the same transaction as the messages. A repeat returns `200 {duplicate:true, requestId, userMessageId, assistantMessageId, status}` as JSON, not SSE, and never calls the model. Rows older than 7 days are purged.
+* **Disconnect policy: the turn keeps running.** Phones lose connections, so a browser disconnect does not cancel a web turn. It stays bounded by the request timeout, session concurrency and global admission, and the client recovers it from `GET /web/api/conversations/{id}`. Only Stop, revocation, shutdown, timeout or failure end it early. **Streams cannot be resumed:** a reconnecting client polls the saved conversation, which holds partial text while `status` is `streaming`, then the final message. API keys keep the M4 rule, where disconnect cancels.
+* Delivery: a bounded channel of 1024 with `try_send`. When a client stops reading, deltas are dropped and the stream closes with `error {code:"stream_stalled"}`; the turn continues and the client reloads.
+* Limits per session: 2 concurrent turns (`429 session_busy`), 30 sends a minute (`429 too_many_requests`). Global admission (`queue_full`) and all assistant input and output limits apply.
+* Regenerate: same rule as desktop, and the target must be the last assistant message.
+* New event `ai_conversation_changed {conversationId}` after a web turn starts and ends, so an open desktop reloads (G5). No message text in it. It must be added to `is_forwarded_event`.
+* After registering a turn, the session is re-checked, as in the M4 revocation fix.
+
+### Revocation and shutdown
+
+| Event | New requests | Running work |
+|---|---|---|
+| Session revoked or logged out | Rejected at once | That session's turns are cancelled; partial text saved as `stopped` |
+| API key revoked | Rejected at once | Cancelled at once (M4) |
+| Remote disabled | Listener closes at once | All remote web and `/v1`-via-remote turns cancelled. Desktop chat, the local gateway, sites and Ollama untouched |
+| Browser disconnect | Not applicable | Web turn continues, API request cancels |
+| Host shutdown | Listener gone | On restart `streaming` becomes `interrupted`, already implemented |
+| Model failure | Not applicable | Message `failed` with a coded error |
+
+### Remote configuration and states
+
+Settings row `key='remote'`: `RemoteConfig {hostname?, port, webAssistantIds, plainChat}`. `ai_remote_status` returns `state`: `disabled | local_only | prepared | activating | unverified | active | disabling | error`.
+
+`disabled` means AI is off. `local_only` means nothing remote is configured. `prepared` means the owner password is set and a plan is current, but nothing exists at Cloudflare. `unverified` means resources exist and the connector runs, but no external check has passed. `active` means the checks passed from this PC through public DNS, with `verifiedAt`. A connected tunnel alone is never `active`.
+
+### Tunnel staging (`crates/hostify-engine/src/remote_tunnel.rs`)
+
+The AI code does not call the supervisor. A `RemoteHost` trait, implemented by `Engine` and faked in tests, provides: `cloudflare() -> CloudflareClient`, `start_connector(id, token)`, `stop_connector(id)`, `connector_connections(id)`, secret get/put/delete, `site_hostnames()`, `web_assets_present()`. The connector uses supervisor key `ai-remote:<id>`, never `tunnel:<id>`, because `stop_tunnels` and startup recovery act on the `tunnel:` prefix and must not touch it. Its token is stored as `ai-remote-tunnel:<id>`.
+
+* **Hostname rule:** lowercase ASCII FQDN, at least 3 labels (a zone apex is rejected, since it usually carries other records), no wildcard, no IP, not `localhost`, not under `cfargotunnel.com`, and not used by any Hostify site or deployment.
+* **`ai_remote_plan {hostname}`** is read-only: only GET calls to Cloudflare. It returns `{planId, planHash, hostname, expiresAt, account, zone, tunnel: {name, action: "create"|"reuse_owned"|"conflict"}, ingress: {service}, dns: {action, existing?}, auth, exposure, cleanup, blockers[]}`. Tunnel name `hostify-remote-ai-<8 hex install id>`. A same-named tunnel not in our journal is `conflict`. Any existing DNS record not pointing at our journaled tunnel is `conflict`. Blockers: no owner password, no bundle, no assistant selected and plain chat off, cloudflared missing, token missing or lacking permission. Plans expire in 10 minutes.
+* **`ai_remote_activate {planId, planHash, confirmHostname}`** re-reads the plan and fails on any difference (`plan_changed`). Steps: create the tunnel, journal; store the token; set ingress for exactly `hostname -> http://127.0.0.1:<port>` plus the catch-all 404; create DNS, journal; start the listener; start the connector. Each step is journaled before the next one starts. On failure: state `error` and rollback of only what the journal says was created.
+* **`ai_remote_verify`** runs bounded checks from this PC through public DNS: DNS answer, HTTPS certificate valid, marker nonce matches, `GET /web/api/conversations` anonymous is 401, `/v1/assistants` without a key is 401, `/web/api/keys` and `/api/tags` are 404, and an authorized request with a 2-minute scoped key (revoked afterwards) lists the intended assistant. Results are recorded per check with time. Failure or no network reports "Not externally verified" and never falls back to a local request.
+* **`ai_remote_disable {cleanup}`:** stops the connector and listener and cancels work. With `cleanup:true` it deletes only the DNS record and tunnel that the journal marks as created by Hostify, and re-checks the DNS record still points at our tunnel before deleting it. A failed cleanup leaves the journal entry so it can be retried.
+* **Restart recovery:** an activation found `activating` becomes `error` with a retry or rollback choice. `unverified` and `active` restart the listener and connector.
+
+### Storage (AI schema `user_version` 6, `crates/hostify-ai/src/remote.rs`)
+
+`remote_owner(id=1, password_hash, updated_at)`, `remote_sessions(id, verifier, csrf_token, device_label, created_at, last_seen_at, idle_expires_at, expires_at, revoked_at)`, `remote_login_state(id=1, window_start, failures, locked_until)`, `remote_idempotency(user_id, conversation_id, client_message_id, request_id, user_message_id, assistant_message_id, created_at, PRIMARY KEY(user_id,conversation_id,client_message_id))`, `remote_audit(id, at, event, detail)` capped at 1000 rows, `remote_activation(id=1, hostname, account_id, zone_id, tunnel_id, tunnel_created, dns_id, dns_created, ingress_set, nonce, state, plan_json, verification_json, updated_at)`.
+
+Audit events: `login_success`, `login_failure`, `login_locked`, `session_revoked`, `sessions_revoked_all`, `password_changed`, `remote_enabled`, `remote_disabled`, `activation_failed`, `api_auth_failure`, `policy_rejected`. `detail` is short fixed text. Never in logs, audit or errors: passwords, cookies, CSRF tokens, Authorization headers, full keys, tunnel tokens, prompts or replies.
+
+### Desktop IPC (never reachable from the listener)
+
+`ai_remote_status`, `ai_remote_owner_set {password}`, `ai_remote_configure {port?, webAssistantIds?, plainChat?}`, `ai_remote_sessions`, `ai_remote_session_revoke {id}`, `ai_remote_sessions_revoke_all`, `ai_remote_login_unlock`, `ai_remote_plan`, `ai_remote_activate`, `ai_remote_verify`, `ai_remote_disable`, `ai_remote_audit {limit?}`.
+
+```ts
+type RemoteState = 'disabled'|'local_only'|'prepared'|'activating'|'unverified'|'active'|'disabling'|'error';
+interface RemoteStatus {
+  state: RemoteState; ownerSet: boolean; hostname: string|null; publicUrl: string|null; // publicUrl only in unverified or active
+  apiBaseUrl: string|null; port: number; webAssistantIds: string[]; plainChat: boolean;
+  listenerRunning: boolean; connectorConnected: boolean|null; webAssetsPresent: boolean;
+  activeSessions: number; activeRequests: number; loginLocked: boolean;
+  verification: { verifiedAt: string|null; lastCheckedAt: string|null; checks: {name: string; passed: boolean; detail: string}[] } | null;
+  ownedResources: { tunnelId?: string; tunnelCreated: boolean; dnsId?: string; dnsCreated: boolean } | null;
+  error: {code: string; message: string} | null;
+}
+```
+
+```ts
+interface RemotePlan { // ai_remote_plan
+  planId: string; planHash: string; hostname: string; expiresAt: string;
+  account: {name: string}; zone: {name: string};
+  tunnel: {name: string; action: 'create'|'reuse_owned'|'conflict'}; ingress: {service: string};
+  dns: {action: 'create'|'reuse'|'update_own'|'conflict'; existing?: {kind: string; content: string}};
+  auth: string; exposure: {reachable: string[]; private: string[]}; cleanup: string[];
+  blockers: {code: string; message: string}[];
+}
+interface RemoteSession { id: string; deviceLabel: string; createdAt: string; lastSeenAt: string; expiresAt: string }
+interface RemoteAuditEvent { id: number; at: string; event: string; detail: string }
+```
+
+`ai_remote_activate`, `ai_remote_verify`, `ai_remote_disable` and `ai_remote_configure` return `RemoteStatus`. `ai_remote_owner_set`, `ai_remote_session_revoke`, `ai_remote_sessions_revoke_all` and `ai_remote_login_unlock` return `{ok:true}`. The UI lives in `src/ai/pages/Remote.tsx`; its preview data is `src/ai/mockRemote.ts`.
+
+### Web bundle
+
+Entry `remote.html` and `src/remote/**`, built by `vite.remote.config.ts` into `dist-remote/` (gitignored), script `build:remote`. `crates/hostify-engine/build.rs` compiles it in as a generated table; a missing directory gives an empty table and `web_assets_missing`. `scripts/prepare-sidecar.ps1` builds it before the engine. `src/remote/**` must not import `@tauri-apps/*`, `src/ai/api.ts` or `src/ai/store.ts`. It may import `src/ai/markdown.ts` and `src/ai/components/References.tsx`. A unit test checks the import graph and scans the built files for `__TAURI`, `ai_invoke`, `hfy_`, `127.0.0.1`, `C:\\` and `D:\\`. Nothing goes in `localStorage` except theme.
+
+### Ownership for M5 (no concurrent edits; tasks run one at a time)
+
+| Area | Owner |
+|---|---|
+| `crates/hostify-ai/src/remote.rs`, schema v6 | Codex R1 |
+| `remote_gateway.rs`, `build.rs`, small `gateway.rs` export of the route function, `tests/ai_remote_gateway.rs` | Codex R2 |
+| `ai_remote_turn.rs`, `active_turns` in `ai.rs` and `ai_gateway_turn.rs`, G4 cleanup, `tests/ai_remote_chat.rs` | Codex R3 |
+| `remote_tunnel.rs`, `ai_remote_admin.rs`, `RemoteHost` on `Engine`, supervisor connector method, fake Cloudflare, `tests/ai_remote_tunnel.rs` | Codex R4 |
+| `src/remote/**`, `remote.html`, `vite.remote.config.ts`, `examples/remote_dev.rs`, `tests/ui/remote.test.mjs`, `tests/unit/remote*.test.ts`, remote backend example | Codex R5 |
+| `src/ai/pages/Remote.tsx`, `src/ai/components/remote/**`, additions to `src/ai/{types,api,store,mock}.ts`, `src-tauri/src/engine.rs` event allowlist, Arabic tests and copy | Claude |
+| Cargo manifests and `Cargo.lock`, this contract, threat model, all reviews, `docs/AI_API.md`, `docs/AI_ARCHITECTURE.md`, `docs/AI_HANDOFF.md`, `.gitignore`, `scripts/prepare-sidecar.ps1` | Claude |
+
+Codex writes no Arabic. Direct collaboration means launching Codex as a subagent through `codex:codex-rescue`, with no live back-and-forth.
+
+## Log for M5
+
+* 2026-11-02 Claude: wrote `ai_remote_turn.rs` (web send, idempotency, one turn per conversation, disconnect survival, revocation cancel) after Codex R3 stopped partway, and `src/ai/pages/Remote.tsx`. By the user's instruction testing stopped: all M5 engine code after R1 is compile-checked only and has never run. **NOT DONE: Codex R4 (task file `codex-m5-r4`): `remote_tunnel.rs`, `ai_remote_admin.rs`, `RemoteHost`, all `ai_remote_*` IPC, restart recovery.** Until R4 exists the desktop Remote access page cannot load against a real engine and nothing starts the listener. No DNS, tunnel or public exposure was changed.
+
+* 2026-11-02 Codex R3: partial conversation guard, coded errors and detail response compile-checked; untested by instruction. Web turns and cancellation remain unfinished.
+
+* 2026-11-02 Codex R2: added the remote listener and embedded asset table; `cargo check -p hostify-engine --offline -j 2` passed with the existing hostify-core unused-import warning. Compile-checked and untested by user instruction; R3 turn routes return `remote_disabled` and session turn cancellation awaits R3.
+
+* 2026-11-02 Codex R5: built the remote chat web bundle against the documented contract; live integration remains unverified because the remote listener is not present in this checkout. No tests or Cargo commands were run.
+
+* 2026-11-02 Claude: M5.0. Read the required docs and code, checked M4 prerequisites and recorded gaps G1-G6. Added `argon2` to `hostify-ai`. Wrote this contract before any implementation.
+
+* 2026-11-02 Codex R1: partial only: added schema v6, password hash and verify, owner lookup, remote config, activation journal and idempotency lookup. Sessions, owner store, login limiter, turn preparation, audit operations and most required tests remain undone. The required DateTime<Utc> API needs a direct chrono dependency, but manifest edits were prohibited. Offline remote tests: 2 passed, 0 failed; integration tests: 0 passed, 0 failed. No commit or push.
+
+* 2026-11-02 Codex R1 continuation: completed remote owner storage, sessions, persistent login limiter, transactional turn preparation, audit and required tests. Offline remote tests: 8 passed, 0 failed; integration tests: 0 passed, 0 failed. No commit or push.
+
+* 2026-11-02 Codex R2: blocked before implementation: hostify-engine lacks a direct subtle dependency and the allowed storage API exposes no CSRF comparison; manifest and storage changes were forbidden. ai_remote_gateway target does not exist (0 tests run); unfiltered ai_gateway: 7 passed, 0 failed. No commit or push.
+
 ## Log for M3
 
 * 2026-11-02 Codex review of Claude's code, read-only, findings not reproduced by Codex. Claude confirmed all four by reading the code and fixed them: a reply finishing after a delete could save its excerpt again; the import timeout dropped a running job, so a late activation could be marked failed (the timeout now cancels the job instead); delete could leave files while a PDF child still held them (the job now removes them after the child exits, and startup sweeps any leftovers); two simultaneous updates could both pass admission (the queue place and source are now reserved together before preparation). The deleted-excerpt fix, delete during import and simultaneous updates have tests. The timeout fix has none, because it would need a 300 s wait or a test-only timer.
@@ -400,3 +596,5 @@ Codex writes no Arabic. Claude writes Arabic tests and copy.
 * 2026-11-02 Codex K1: partial only: added v4 schema, FTS triggers, connection WAL/busy timeout, revision interruption recovery, grounding config and assistant draft/publish source checks. Knowledge extraction, path safety, chunking, normalization, retrieval, knowledge repository and filesystem cleanup remain undone; engine error mapping and grounding behavior remain unwired. Rust test counts: 0 run, 0 passed, 0 failed; cargo test and engine check were blocked before compilation by access denied to D:\Hostify-Build\rc-target. System SQLite 3.45.3 schema/FTS smoke check passed, not bundled SQLite verification; rustfmt check passed. pdf-extract 0.12 fetch failed due to network restriction and is unavailable offline. No contract change requested; engine must map source_unavailable during later wiring. No commit or push.
 
 * 2026-11-02 Codex K1b: partial knowledge modules compile; added extraction and path checks, normalization, basic chunking, lexical retrieval and revision storage, plus one combined isolation/Arabic/injection/replacement/deletion test. Offline hostify-ai tests: 23 unit and 8 integration passed; engine check passed with existing hostify-core unused Write warning. Remaining: extraction tests, encrypted-PDF verification, paragraph/sentence chunking, near-duplicate detection, complete Unicode case folding, retrieval unavailable sources, SHA-256 content hashing, storage metadata and cleanup integration, and full deletion/retrieval safety review. No commit or push.
+
+* 2026-11-02 Codex continuation after Claude usage limit: completed missing R4 desktop IPC, RemoteHost and isolated connector supervision, read-only planning, hash-bound activation, conservative cleanup, bounded host-PC verification and recovery. Integrated conversation-change refresh, remote chat fixes and backend example. Reviewed and fixed password-reset/login race and cancellation of remote API work on shutdown. Engine cargo check, frontend/remote builds and lint passed. No tests run per user instruction; no runtime security/Cloudflare verification claimed. Release packaging status and limitations are in AI_HANDOFF.md. No commits/push/public changes/app stops.

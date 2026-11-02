@@ -3,6 +3,8 @@ pub mod ai;
 pub mod ai_admin;
 pub mod ai_gateway_turn;
 pub mod ai_knowledge;
+pub mod ai_remote_admin;
+pub mod ai_remote_turn;
 #[cfg(windows)]
 pub mod cli;
 pub mod gateway;
@@ -11,6 +13,9 @@ pub mod mysql;
 mod php;
 #[cfg(windows)]
 pub mod pipe;
+pub mod remote_gateway;
+pub mod remote_host;
+pub mod remote_tunnel;
 pub mod security_center;
 pub mod state;
 pub mod supervisor;

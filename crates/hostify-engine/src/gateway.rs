@@ -54,17 +54,28 @@ struct Tracked {
     token: CancellationToken,
 }
 #[derive(Default)]
-struct Inner {
+pub(crate) struct Inner {
     state: GatewayState,
     cancel: Option<CancellationToken>,
     requests: HashMap<String, Tracked>,
     buckets: HashMap<String, (f64, Instant)>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
+impl Inner {
+    pub(crate) fn cancel_requests(&self) {
+        for request in self.requests.values() {
+            request.token.cancel();
+        }
+    }
+    pub(crate) fn active_requests(&self) -> usize {
+        self.requests.len()
+    }
+}
 #[derive(Default)]
 pub struct Gateway {
     inner: Arc<Mutex<Inner>>,
     apply_lock: tokio::sync::Mutex<()>,
+    remote_inner: Mutex<Option<std::sync::Weak<Mutex<Inner>>>>,
 }
 impl Gateway {
     pub fn new() -> Self {
@@ -162,7 +173,24 @@ impl Gateway {
             })
             .unwrap_or_default()
     }
+    pub(crate) fn attach_remote(&self, inner: &Arc<Mutex<Inner>>) {
+        if let Ok(mut remote) = self.remote_inner.lock() {
+            *remote = Some(Arc::downgrade(inner));
+        }
+    }
     pub fn cancel_key(&self, key_id: &str) {
+        if let Some(remote) = self
+            .remote_inner
+            .lock()
+            .ok()
+            .and_then(|r| r.as_ref().and_then(std::sync::Weak::upgrade))
+        {
+            if let Ok(inner) = remote.lock() {
+                for tracked in inner.requests.values().filter(|t| t.key == key_id) {
+                    tracked.token.cancel();
+                }
+            }
+        }
         if let Ok(inner) = self.inner.lock() {
             for tracked in inner.requests.values().filter(|t| t.key == key_id) {
                 tracked.token.cancel();
@@ -190,7 +218,7 @@ impl Gateway {
 }
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
-type Out = Response<Body>;
+pub(crate) type Out = Response<Body>;
 
 fn with_body(status: StatusCode, content_type: &'static str, bytes: Bytes) -> Out {
     let mut r = Response::new(Full::new(bytes).boxed_unsync());
@@ -232,10 +260,11 @@ fn message_for(code: &str) -> String {
     };
     fixed.to_owned()
 }
-fn status_for(code: &str) -> StatusCode {
+pub(crate) fn status_for(code: &str) -> StatusCode {
     match code {
         "invalid_input" | "invalid_json" | "input_too_large" | "context_overflow"
         | "unsupported_field" => StatusCode::BAD_REQUEST,
+        "conversation_busy" => StatusCode::CONFLICT,
         "invalid_api_key" => StatusCode::UNAUTHORIZED,
         "assistant_not_permitted" | "model_not_permitted" | "origin_not_allowed" => {
             StatusCode::FORBIDDEN
@@ -291,7 +320,7 @@ fn coded(code: &str, id: &str) -> Out {
         id,
     )
 }
-fn error_code(e: &anyhow::Error) -> String {
+pub(crate) fn error_code(e: &anyhow::Error) -> String {
     serde_json::from_str::<Value>(&e.to_string())
         .ok()
         .and_then(|v| v["code"].as_str().map(str::to_owned))
@@ -512,7 +541,7 @@ async fn json_body(request: Request<Incoming>, id: &str) -> Result<Value, Out> {
     }
 }
 
-async fn route(
+pub(crate) async fn route(
     request: Request<Incoming>,
     service: Arc<AiService>,
     inner: Arc<Mutex<Inner>>,

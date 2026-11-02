@@ -421,6 +421,7 @@ impl Engine {
             .clone()
     }
     pub async fn shutdown(&self) {
+        self.ai().remote.stop().await;
         self.ai().gateway.stop().await;
         crate::build::shutdown(self).await;
         let tasks = self
@@ -538,6 +539,8 @@ impl Engine {
         // A gateway that cannot start records why and leaves the engine and sites alone.
         let ai = self.ai();
         tokio::spawn(async move { ai.gateway_restore().await });
+        let remote_engine = self.clone();
+        tokio::spawn(async move { crate::ai_remote_admin::recover(remote_engine).await });
         // Retry durable cleanup failures while the engine remains running, serialized with publish.
         let store = self.store.clone();
         let secrets = self.secrets.clone();
@@ -770,6 +773,15 @@ impl Engine {
         }
         let s = &self.store;
         match method {
+            m if m.starts_with("ai_remote_") => crate::ai_remote_admin::dispatch(self, m, p).await,
+            "ai_settings_set" => {
+                let _guard = self.operations.lock().await;
+                let saved = self.ai().dispatch(method, p).await?;
+                if saved["enabled"] == false {
+                    crate::ai_remote_admin::stop_connector(self).await?;
+                }
+                Ok(saved)
+            }
             m if m.starts_with("ai_") => self.ai().dispatch(m, p).await,
             "list_app_templates" => Ok(json!(hostify_core::catalog::list())),
             "create_site_from_template" => {
