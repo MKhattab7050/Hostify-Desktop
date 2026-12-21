@@ -6,6 +6,8 @@ use tauri::{
     tray::TrayIconBuilder,
 };
 use tauri_plugin_dialog::DialogExt;
+mod ai_error;
+use ai_error::ai_error;
 mod engine;
 mod windows;
 // Compile the shared pure resolver without adding a workspace dependency.
@@ -23,6 +25,14 @@ macro_rules! forward {
         }
     )*};
 }
+#[tauri::command]
+async fn ai_invoke(client: Client<'_>, method: String, params: Value) -> Result<Value, Value> {
+    if !method.starts_with("ai_") {
+        return Err(json!({"code":"invalid_input", "message":"Only AI methods are allowed"}));
+    }
+    client.call(&method, params).await.map_err(|e| ai_error(&e))
+}
+
 forward! {
     mysql_setup(version: String => "version"); mysql_status(); mysql_start(); mysql_stop(); mysql_restart();
     list_databases();
@@ -45,6 +55,8 @@ forward! {
     github_configure_source(site_id: String => "siteId", repository: String => "repository", branch: String => "branch", enabled: bool => "enabled");
     github_pending_pushes(site_id: String => "siteId");
     github_reject_push(site_id: String => "siteId", delivery_id: String => "deliveryId");
+    site_health(site_id: String => "siteId");
+    delete_site_snapshot(site_id: String => "siteId", snapshot_id: String => "snapshotId");
     site_snapshot_schedule(site_id: String => "siteId");
     set_site_snapshot_schedule(site_id: String => "siteId", enabled: bool => "enabled", every_hours: u32 => "everyHours");
     create_site_snapshot(site_id: String => "siteId");
@@ -101,13 +113,21 @@ async fn save_settings(client: Client<'_>, settings: Value) -> Result<Value, Str
 }
 #[tauri::command]
 async fn pick_path(app: tauri::AppHandle, kind: String) -> Result<Option<String>, String> {
-    if !matches!(kind.as_str(), "directory" | "zip") {
-        return Err("Choose a directory or ZIP file".into());
+    if !matches!(kind.as_str(), "directory" | "zip" | "knowledge" | "gguf") {
+        return Err("Choose a directory, ZIP file, document or model file".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let dialog = app.dialog().file();
         let selected = if kind == "directory" {
             dialog.blocking_pick_folder()
+        } else if kind == "knowledge" {
+            dialog
+                .add_filter("Text, Markdown or PDF", &["txt", "md", "pdf"])
+                .blocking_pick_file()
+        } else if kind == "gguf" {
+            dialog
+                .add_filter("GGUF model", &["gguf"])
+                .blocking_pick_file()
         } else {
             dialog
                 .add_filter("ZIP archive", &["zip"])
@@ -143,9 +163,22 @@ async fn pick_snapshot_destination(app: tauri::AppHandle) -> Result<Option<Strin
     .map_err(|e| e.to_string())?
 }
 
+/// Brings the main window back from the tray, the taskbar or behind other windows.
+fn reveal_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let result = tauri::Builder::default()
+        // Must be registered first. A second launch exits and reveals this window.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            reveal_main_window(app)
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -170,13 +203,7 @@ pub fn run() {
                 .tooltip("Hostify — hosting continues when the window closes")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
-                    }
+                    "open" => reveal_main_window(app),
                     "quit" => app.exit(0),
                     _ => {}
                 });
@@ -199,6 +226,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            ai_invoke,
             mysql_setup,
             mysql_status,
             mysql_start,
@@ -234,6 +262,8 @@ pub fn run() {
             github_configure_source,
             github_pending_pushes,
             github_reject_push,
+            site_health,
+            delete_site_snapshot,
             site_snapshot_schedule,
             set_site_snapshot_schedule,
             create_site_snapshot,

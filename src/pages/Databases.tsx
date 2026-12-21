@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Copy, Database, Eye, EyeOff, HardDriveDownload, Play, Plus, RefreshCw, Square, Trash2 } from "lucide-react";
 import { useStore } from "../store";
 import { api } from "../lib/api";
-import { Button, Card, Confirm, Empty, Field, IconButton, Modal, PageHeader, Pill, Skeleton, fmtBytes, fmtTime } from "../components/ui";
+import { Button, Card, Confirm, Empty, Field, IconButton, Modal, PageHeader, Pill, Skeleton, Freshness, LoadError, SectionTitle, fmtBytes, fmtTime } from "../components/ui";
 import { RuntimeInstall } from "./Runtimes";
 import type { DatabaseBackup, DatabaseConnection, ManagedDatabase, MysqlStatus, RuntimeStatus } from "../lib/types";
 
@@ -14,7 +14,7 @@ function TypedConfirm({ title, name, action, children, onConfirm, onClose }: { t
   return (
     <Modal title={title} onClose={onClose} footer={<>
       <Button onClick={onClose}>Keep it</Button>
-      <Button variant="danger" busy={busy} disabled={typed !== name} onClick={async () => { setBusy(true); setErr(undefined); try { await onConfirm(typed); onClose(); } catch (e) { setErr((e as Error).message); setBusy(false); } }}>{action}</Button>
+      <Button variant="danger" busy={busy} disabled={typed !== name} title={typed !== name ? `Type ${name} to confirm` : undefined} onClick={async () => { setBusy(true); setErr(undefined); try { await onConfirm(typed); onClose(); } catch (e) { setErr((e as Error).message); setBusy(false); } }}>{action}</Button>
     </>}>
       <div className="grid gap-3">{children}
         <Field label={`Type ${name} to confirm`} value={typed} spellCheck={false} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
@@ -49,7 +49,7 @@ function CreateDialog({ onClose, onCreated }: { onClose: () => void; onCreated: 
         {err && <p role="alert" className="selectable text-buoy">{err}</p>}
         <div className="flex justify-end gap-2"><Button onClick={onClose}>Cancel</Button>
           {conflict && <Button variant="danger" busy={busy} onClick={(e) => create(e, true)}>Replace those variables</Button>}
-          <Button type="submit" variant="primary" busy={busy} disabled={!valid}>Create database</Button></div>
+          <Button type="submit" variant="primary" busy={busy} disabled={!valid} title={!valid ? "Enter a valid database name" : undefined}>Create database</Button></div>
       </form>
     </Modal>
   );
@@ -78,7 +78,7 @@ function Details({ db, onChanged, onClose }: { db: ManagedDatabase; onChanged: (
               <IconButton label={password !== undefined ? "Hide password" : "Show password"} onClick={reveal}>{password !== undefined ? <EyeOff size={15} /> : <Eye size={15} />}</IconButton><IconButton label="Copy password" onClick={copy}><Copy size={15} /></IconButton></dd></dl> : !err && <Skeleton className="h-20" />}
           <p className="text-[13px] text-ink2">MySQL only accepts connections from this PC, so only software running here can use these.</p>
           <div className="flex flex-wrap items-center gap-2"><Button size="sm" busy={testing} onClick={runTest}>Test connection</Button><Button size="sm" variant="ghost" onClick={() => setRotating(true)}><RefreshCw size={13} aria-hidden />Change password</Button></div>
-          {test && <p role={test.ok ? "status" : "alert"} className={test.ok ? "text-[13px] text-kelp" : "selectable text-[13px] text-buoy"}>{test.ok ? `Connected in ${test.elapsedMs} ms. ` : ""}{test.detail}</p>}
+          {test && <p role={test.ok ? "status" : "alert"} className={test.ok ? "text-[13px] text-ok" : "selectable text-[13px] text-buoy"}>{test.ok ? `Connected in ${test.elapsedMs} ms. ` : ""}{test.detail}</p>}
         </section>
         <section className="grid gap-2"><div className="flex items-center justify-between gap-2"><h3 className="font-semibold">Backups</h3><Button size="sm" busy={backingUp} onClick={backup}><HardDriveDownload size={13} aria-hidden />Back up now</Button></div>
           {!backups && !err && <Skeleton className="h-12" />}
@@ -103,11 +103,12 @@ export function Databases() {
   const toast = useStore((s) => s.toast);
   const [status, setStatus] = useState<MysqlStatus>(); const [dbs, setDbs] = useState<ManagedDatabase[]>(); const [runtime, setRuntime] = useState<RuntimeStatus>(); const [err, setErr] = useState<string>();
   const [creating, setCreating] = useState(false); const [open, setOpen] = useState<string>(); const [deleting, setDeleting] = useState<string>(); const [busy, setBusy] = useState<string>();
+  const [at, setAt] = useState<number>();
   const load = useCallback(async () => {
     try {
       const [s, rt] = await Promise.all([api.mysqlStatus(), api.listRuntimes()]);
-      setStatus(s); setRuntime(rt.find((r) => r.kind === "mysql")); setErr(undefined);
-      setDbs(s.setUp ? await api.listDatabases() : []);
+      const databases = s.setUp ? await api.listDatabases() : [];
+      setStatus(s); setRuntime(rt.find((r) => r.kind === "mysql")); setDbs(databases); setAt(Date.now()); setErr(undefined);
     } catch (e) { setErr((e as Error).message); }
   }, []);
   useEffect(() => { void load(); const t = setInterval(() => { if (!document.hidden) void load(); }, 15000); return () => clearInterval(t); }, [load]);
@@ -115,11 +116,12 @@ export function Databases() {
   const detail = dbs?.find((d) => d.name === open);
 
   return (
-    <div className="mx-auto grid max-w-[1040px] gap-5">
+    <div className="mx-auto grid max-w-[1080px] gap-5">
       <PageHeader title="Databases" sub="MySQL for your websites. It only accepts connections from this PC.">
-        {status?.setUp && <Button variant="primary" disabled={!status.running} onClick={() => setCreating(true)}><Plus size={15} aria-hidden />Create database</Button>}
+        {status?.setUp && <Button variant="primary" disabled={!status.running} title={!status.running ? "Start MySQL first" : undefined} onClick={() => setCreating(true)}><Plus size={15} aria-hidden />Create database</Button>}
       </PageHeader>
-      {err && <Card className="border-buoy bg-buoysoft p-4"><p role="alert" className="selectable">{err}</p><div className="mt-2"><Button size="sm" onClick={load}>Try again</Button></div></Card>}
+      {err && !status && <LoadError what="databases" error={err} onRetry={load} />}
+      <SectionTitle title="Database server"><Freshness at={at} error={status ? err : undefined} onRetry={load} /></SectionTitle>
       {!status && !err && <Skeleton className="h-32" />}
 
       {status && !status.setUp && (

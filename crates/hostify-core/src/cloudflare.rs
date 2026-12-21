@@ -352,7 +352,7 @@ impl CloudflareClient {
                 out = out.replace(secret, "[redacted]");
             }
         }
-        out.replace(['\r', '\n'], " ")
+        crate::diagnostics::redact(&out).replace(['\r', '\n'], " ")
     }
     fn log(&self, method: &reqwest::Method, path: &str, status: u16, detail: &str, start: Instant) {
         if let Some(logger) = &self.logger {
@@ -678,6 +678,16 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path, query_param},
     };
+    #[test]
+    fn provider_redaction_scrubs_unregistered_credential_shapes() {
+        let client = CloudflareClient::new("https://example.invalid", "registered-token");
+        let output =
+            client.redact("Authorization: Basic abc mysql://u:pw@host:3306/x password=short");
+        assert!(!output.contains("abc"));
+        assert!(!output.contains(":pw@"));
+        assert!(!output.contains("short"));
+        assert!(output.contains("host:3306"));
+    }
     #[tokio::test]
     async fn token_and_permission_errors() {
         let s = MockServer::start().await;

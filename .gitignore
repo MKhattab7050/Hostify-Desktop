@@ -30,3 +30,4 @@ dist-ssr
 **/target/
 
 /.dev-data/
+dist-remote

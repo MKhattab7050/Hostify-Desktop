@@ -111,11 +111,12 @@ export interface SiteSnapshot {
   includesDatabase: false; includesSecrets: false; mayContainSecrets: boolean;
 }
 
-/** Local file-only backup cadence; paused at five retained copies, never deleting automatically. */
+/** Local file-only backup cadence. Retention fields come from newer engines; absent means unknown. */
 export interface SiteSnapshotSchedule {
   enabled: boolean; everyHours: 24 | 72 | 168;
   lastRunUnix: number | null; lastAttemptUnix: number | null;
   pausedForCapacity: boolean;
+  retained?: number; capacity?: number; storageBytes?: number; lastError?: string | null;
 }
 
 /** Built-in Hostify templates. Dynamic projects are never auto-trusted or auto-started. */
@@ -151,4 +152,14 @@ export interface GithubSource {
 export interface GithubPendingPush {
   deliveryId: string; siteId: string; repository: string; branch: string;
   commitSha: string; state: "awaiting_review" | "rejected" | "approved";
+}
+
+/** Fresh evidence for one website (engine `site_health`). `ok: null` means not checked or not applicable, never healthy. */
+export interface Probe { ok: boolean | null; status?: number; latencyMs?: number; detail: string; checkedAt?: string }
+export interface SiteHealth {
+  siteId: string; checkedAt: string;
+  process: { state: SiteStatus; detail?: string };
+  local: Probe;
+  /** Checked from this PC, which can differ from the outside world (DNS cache, hairpin routing). */
+  public: Probe & { hostname?: string; fromThisPc: true };
 }

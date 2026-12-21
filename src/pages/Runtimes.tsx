@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Boxes, Download, Trash2 } from "lucide-react";
 import { useStore } from "../store";
 import { api, listen } from "../lib/api";
-import { Button, Card, Confirm, Empty, Meter, PageHeader, Pill, Skeleton, fmtBytes } from "../components/ui";
+import { Button, Card, Confirm, Empty, Meter, PageHeader, Pill, Skeleton, Freshness, LoadError, SectionTitle, fmtBytes } from "../components/ui";
 import type { RuntimeKind, RuntimeProgress, RuntimeStatus } from "../lib/types";
 
 export const RUNTIME_NAMES: Record<RuntimeKind, string> = { node: "Node.js", php: "PHP", mysql: "MySQL" };
@@ -35,14 +35,16 @@ export function RuntimeInstall({ kind, version, onDone, label = "Install" }: { k
 export function Runtimes() {
   const sites = useStore((s) => s.sites); const toast = useStore((s) => s.toast);
   const [list, setList] = useState<RuntimeStatus[]>(); const [err, setErr] = useState<string>(); const [removing, setRemoving] = useState<RuntimeStatus>();
-  const load = useCallback(() => api.listRuntimes().then((l) => { setList(l); setErr(undefined); }).catch((e) => setErr((e as Error).message)), []);
+  const [at, setAt] = useState<number>();
+  const load = useCallback(() => api.listRuntimes().then((l) => { setList(l); setAt(Date.now()); setErr(undefined); }).catch((e) => setErr((e as Error).message)), []);
   useEffect(() => { void load(); }, [load]);
   const used = (list ?? []).reduce((n, r) => n + (r.sizeBytes ?? 0), 0);
 
   return (
-    <div className="mx-auto grid max-w-[1040px] gap-5">
+    <div className="mx-auto grid max-w-[1080px] gap-5">
       <PageHeader title="Runtimes" sub={list ? `The software your apps run on. Installed copies use ${fmtBytes(used)}.` : "The software your apps run on."} />
-      {err && <Card className="border-buoy bg-buoysoft p-4"><p role="alert" className="selectable">{err}</p><div className="mt-2"><Button size="sm" onClick={load}>Try again</Button></div></Card>}
+      {err && !list && <LoadError what="runtimes" error={err} onRetry={load} />}
+      <SectionTitle title="Available runtimes"><Freshness at={at} error={list ? err : undefined} onRetry={load} /></SectionTitle>
       {!list && !err && <Skeleton className="h-44" />}
       {list && list.length === 0 && <Card><Empty icon={<Boxes size={20} />} title="No runtimes available" body="This version of Hostify doesn't list any runtimes." /></Card>}
       {(["node", "php", "mysql"] as RuntimeKind[]).map((kind) => {

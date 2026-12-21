@@ -63,28 +63,41 @@ fn foreign_host_guard(hosts: &[String]) -> String {
     )
 }
 pub fn generate(sites: &[Site]) -> Result<String, CaddyError> {
-    let mut result = String::from("{\n    admin off\n}\n");
+    // Loopback is a transport boundary, not proof that cloudflared sent a request.
+    let mut result = String::from(
+        "{\n    admin off\n    servers {\n        trusted_proxies static 127.0.0.0/8 ::1/128\n    }\n}\n",
+    );
     for site in sites {
         let foreign_guard = foreign_host_guard(&site.hosts);
-        // No hostname in the address: tunnel requests carry the public Host, and Caddy answers
-        // 200 with an empty body when no site matches. `bind` keeps the listener on loopback.
-        match &site.backend {
-            Backend::Static { root } => {
-                result.push_str(&format!("\nhttp://:{} {{\n    bind 127.0.0.1\n    route {{\n        handle_path /.well-known/hostify-verify/* {{\n            root * {}\n            header Cache-Control no-store\n            file_server\n        }}\n{}        handle {{\n            root * {}\n            @hidden path_regexp hidden (^|/)\\.\n            respond @hidden 404\n            header {{\n                X-Hostify-Verify hostify\n                X-Content-Type-Options nosniff\n                X-Frame-Options DENY\n                Referrer-Policy strict-origin-when-cross-origin\n            }}\n            file_server\n        }}\n    }}\n",site.port,quote(&site.verify_root)?,foreign_guard,quote(root)?));
-            }
-            Backend::Php { root, upstreams } => {
-                // PHP CGI cannot open SCRIPT_FILENAME with the Win32 extended-path prefix.
-                let root_text = root.to_string_lossy();
-                let root = PathBuf::from(root_text.strip_prefix(r"\\?\").unwrap_or(&root_text));
-                let upstreams = upstreams
-                    .iter()
-                    .map(|p| format!("127.0.0.1:{p}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                result.push_str(&format!(r#"
+        result.push_str(&format!(
+            r#"
 http://:{} {{
     bind 127.0.0.1
-    route {{
+    encode zstd gzip
+    header {{
+        X-Hostify-Verify hostify
+        X-Content-Type-Options nosniff
+        X-Frame-Options SAMEORIGIN
+        Referrer-Policy strict-origin-when-cross-origin
+    }}
+"#,
+            site.port
+        ));
+        if matches!(site.backend, Backend::Php { .. }) {
+            result.push_str(r#"    map {http.request.header.X-Forwarded-Proto} {hostify_scheme} {hostify_https} {
+        default http off
+        https https on
+    }
+"#);
+        }
+        result.push_str(&format!(
+            r#"    route {{
+        @untrusted not remote_ip 127.0.0.0/8 ::1/128
+        request_header @untrusted -X-Forwarded-*
+        request_header @untrusted -X-Forwarded-For
+        request_header @untrusted -X-Forwarded-Proto
+        request_header @untrusted -X-Forwarded-Host
+        request_header @untrusted -CF-Connecting-IP
         handle_path /.well-known/hostify-verify/* {{
             root * {}
             header Cache-Control no-store
@@ -93,20 +106,54 @@ http://:{} {{
         handle /.well-known/hostify-caddy-ok {{
             respond 200
         }}
-{}        handle {{
-            route {{
+{}"#,
+            quote(&site.verify_root)?,
+            foreign_guard
+        ));
+        match &site.backend {
+            Backend::Static { root } | Backend::Php { root, .. } => {
+                let root_text = root.to_string_lossy();
+                let root = PathBuf::from(root_text.strip_prefix(r"\\?\").unwrap_or(&root_text));
+                // Strip only the public well-known prefix. Hidden descendants remain private.
+                result.push_str(&format!(
+                    r#"        handle_path /.well-known/* {{
+            root * {}
+            @hiddenWellKnown path_regexp (^|/)\.
+            respond @hiddenWellKnown 404
+            @wellKnownPrivate path_regexp "(?i)(\.php|\.(ini|log)$|::|:\$|[. ]$)"
+            respond @wellKnownPrivate 404
+            file_server
+        }}
+"#,
+                    quote(&root.join(".well-known"))?
+                ));
+                match &site.backend {
+                    Backend::Static { .. } => result.push_str(&format!(
+                        r#"        handle {{
+            root * {}
             @hidden path_regexp (^|/)\.
             respond @hidden 404
-            @private path_regexp "(?i)(::|:\$|[. ]$|(^|/)(composer\.(json|lock)|[^/]*\.(ini|log))(/|$)|^/vendor(/|$))"
-            respond @private 404
-            header {{
-                X-Hostify-Verify hostify
-                X-Content-Type-Options nosniff
-                X-Frame-Options DENY
-                Referrer-Policy strict-origin-when-cross-origin
-            }}
-            root * {}
+            file_server
+        }}
+"#,
+                        quote(&root)?
+                    )),
+                    Backend::Php { upstreams, .. } => {
+                        let upstreams = upstreams
+                            .iter()
+                            .map(|p| format!("127.0.0.1:{p}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        result.push_str(&format!(r#"        handle {{
+            route {{
+                @hidden path_regexp (^|/)\.
+                respond @hidden 404
+                @private path_regexp "(?i)(::|:\$|[. ]$|(^|/)(composer\.(json|lock)|[^/]*\.(ini|log))(/|$)|^/vendor(/|$))"
+                respond @private 404
+                root * {}
                 php_fastcgi {} {{
+                    env HTTPS {{hostify_https}}
+                    env REQUEST_SCHEME {{hostify_scheme}}
                     lb_policy least_conn
                     lb_try_duration 30s
                     unhealthy_request_count 1
@@ -116,15 +163,23 @@ http://:{} {{
                 file_server
             }}
         }}
-    }}
-"#, site.port, quote(&site.verify_root)?, foreign_guard, quote(&root)?, upstreams));
+"#, quote(&root)?, upstreams));
+                    }
+                    _ => unreachable!(),
+                }
             }
-            Backend::Proxy { port } => {
-                result.push_str(&format!("\nhttp://:{} {{\n    bind 127.0.0.1\n    route {{\n        handle_path /.well-known/hostify-verify/* {{\n            root * {}\n            header Cache-Control no-store\n            file_server\n        }}\n        handle /.well-known/hostify-caddy-ok {{\n            respond 200\n        }}\n{}        handle {{\n            header {{\n                X-Hostify-Verify hostify\n                X-Content-Type-Options nosniff\n                X-Frame-Options DENY\n                Referrer-Policy strict-origin-when-cross-origin\n            }}\n            reverse_proxy 127.0.0.1:{} {{\n                flush_interval -1\n            }}\n        }}\n    }}\n", site.port, quote(&site.verify_root)?, foreign_guard, port));
-            }
+            Backend::Proxy { port } => result.push_str(&format!(
+                r#"        handle {{
+            reverse_proxy 127.0.0.1:{} {{
+                flush_interval -1
+            }}
+        }}
+"#,
+                port
+            )),
         }
         result.push_str(&format!(
-            "    log {{\n        output file {}\n    }}\n}}\n",
+            "    }}\n    log {{\n        output file {}\n    }}\n}}\n",
             quote(&site.log)?
         ));
     }
@@ -159,6 +214,46 @@ mod tests {
         assert!(s.contains("respond @hidden 404"));
         assert!(s.contains("X-Hostify-Verify hostify"));
         assert!(!s.contains("browse"));
+    }
+    #[test]
+    fn generated_configs_define_headers_well_known_and_proxy_trust() {
+        for backend in [
+            Backend::Static {
+                root: "site".into(),
+            },
+            Backend::Proxy { port: 9001 },
+            Backend::Php {
+                root: "site".into(),
+                upstreams: vec![9002],
+            },
+        ] {
+            let php = matches!(backend, Backend::Php { .. });
+            let static_or_php = !matches!(backend, Backend::Proxy { .. });
+            let c = generate(&[Site::new("verify".into(), 9000, backend, "log".into())]).unwrap();
+            for expected in [
+                "trusted_proxies static 127.0.0.0/8 ::1/128",
+                "@untrusted not remote_ip 127.0.0.0/8 ::1/128",
+                "request_header @untrusted -X-Forwarded-Proto",
+                "request_header @untrusted -CF-Connecting-IP",
+                "encode zstd gzip",
+                "X-Content-Type-Options nosniff",
+                "Referrer-Policy strict-origin-when-cross-origin",
+                "X-Frame-Options SAMEORIGIN",
+            ] {
+                assert!(c.contains(expected), "missing {expected}");
+            }
+            assert!(!c.contains("Strict-Transport-Security"));
+            if static_or_php {
+                assert!(c.contains("handle_path /.well-known/*"));
+                assert!(c.contains("@hiddenWellKnown path_regexp (^|/)\\."));
+                assert!(c.contains("respond @hidden 404"));
+            }
+            if php {
+                assert!(c.contains("env HTTPS {hostify_https}"));
+                assert!(c.contains("env REQUEST_SCHEME {hostify_scheme}"));
+                assert!(c.contains("https https on"));
+            }
+        }
     }
     #[test]
     fn does_not_return_ephemeral_port_zero() {
@@ -294,11 +389,14 @@ mod marker_integration {
             .unwrap();
         assert_eq!(foreign_resp.status(), 421);
 
-        for path in [
-            "/.env",
-            "/.well-known/anything-else",
-            "/.well-known/hostify-verify/",
-        ] {
+        let well_known = client
+            .get(format!("{base}/.well-known/anything-else"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(well_known.status(), 200);
+        assert_eq!(well_known.text().await.unwrap(), "secret");
+        for path in ["/.env", "/.well-known/hostify-verify/"] {
             assert_eq!(
                 client
                     .get(format!("{base}{path}"))

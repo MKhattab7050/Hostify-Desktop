@@ -8,11 +8,19 @@ name = "hostify-engine"
 path = "src/main.rs"
 
 [dependencies]
+hostify-ai = { path = "../hostify-ai" }
 hostify-core = { path = "../hostify-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "net", "io-util", "fs", "signal"] }
 async-trait = "0.1"
+tokio-util = "0.7"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+sha2 = "0.10"
 sysinfo = "0.33"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -23,7 +31,14 @@ anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 windows-service = "0.7"
 windows-sys = { version = "0.59", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Console", "Win32_System_SystemServices", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+subtle = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+
+[features]
+# Plain HTTP login for the isolated browser test harness only. Never enabled in a release build.
+remote-dev = []
 
 [dev-dependencies]
 tempfile = "3"
+lopdf = "0.42"
 

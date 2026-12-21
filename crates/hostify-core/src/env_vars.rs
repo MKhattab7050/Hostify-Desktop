@@ -137,6 +137,16 @@ fn sensitive(name: &str) -> bool {
     .iter()
     .any(|part| name.contains(part))
 }
+fn url_has_credentials(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    if name != "DATABASE_URL" && !name.ends_with("_URL") {
+        return false;
+    }
+    reqwest::Url::parse(value)
+        .ok()
+        .is_some_and(|url| !url.username().is_empty() || url.password().is_some())
+}
+
 #[derive(Serialize)]
 pub struct ImportResult {
     pub imported: usize,
@@ -224,7 +234,8 @@ pub fn import_dotenv(
                     id,
                     &name,
                     value.as_str(),
-                    sensitive(&name) || mark_secret_names.iter().any(|n| n == &name),
+                    (sensitive(&name) || url_has_credentials(&name, value.as_str()))
+                        || mark_secret_names.iter().any(|n| n == &name),
                 )?;
                 result.imported += 1;
             }
@@ -322,5 +333,20 @@ mod tests {
         let err = reveal(&db, "s", "API_TOKEN").unwrap_err();
         assert!(err.contains("API_TOKEN"));
         assert!(!err.contains(value));
+    }
+}
+
+#[cfg(test)]
+mod url_secret_tests {
+    use super::url_has_credentials;
+    #[test]
+    fn detects_url_credentials() {
+        assert!(url_has_credentials(
+            "DATABASE_URL",
+            "mysql://user:pass@host/db"
+        ));
+        assert!(url_has_credentials("SERVICE_URL", "https://user@host/"));
+        assert!(!url_has_credentials("SERVICE_URL", "https://host/"));
+        assert!(!url_has_credentials("PUBLIC", "https://user:pass@host/"));
     }
 }

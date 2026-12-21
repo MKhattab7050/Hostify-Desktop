@@ -77,7 +77,7 @@ pub fn generate_ini(runtime: &Path, root: &Path, port: u16) -> Result<String> {
         bail!("MySQL needs a nonzero port.")
     }
     Ok(format!(
-        "[mysqld]\nbasedir={}\ndatadir={}\nport={port}\nbind-address=127.0.0.1\nmysqlx=OFF\nlocal_infile=OFF\nskip-name-resolve=ON\nlog-error={}\nenable-named-pipe=OFF\nshared-memory=OFF\ninnodb_buffer_pool_size=128M\nperformance_schema=OFF\nmax_connections=100\ncharacter-set-server=utf8mb4\nsecure-file-priv=NULL\n",
+        "[mysqld]\nbasedir={}\ndatadir={}\nport={port}\nbind-address=127.0.0.1\nmysqlx=OFF\nlocal_infile=OFF\nskip-name-resolve=ON\nlog-error={}\nnamed-pipe=OFF\nshared-memory=OFF\ninnodb_buffer_pool_size=128M\nperformance_schema=OFF\nmax_connections=100\ncharacter-set-server=utf8mb4\nsecure-file-priv=NULL\n",
         quote(runtime)?,
         quote(&root.join("mysql/data"))?,
         quote(&root.join("logs/mysql-error.log"))?
@@ -285,7 +285,7 @@ impl Manager {
                 }
             }
         }
-        text
+        hostify_core::diagnostics::redact(&text)
     }
     pub fn error_log(&self) -> String {
         self.redact(
@@ -1288,6 +1288,16 @@ mod tests {
         (tmp, m)
     }
     #[test]
+    fn mysql_logs_scrub_unknown_credential_shapes() {
+        let (_tmp, manager) = fixture();
+        let output =
+            manager.redact("Authorization: Bearer abc redis://:pw@localhost:6379 password=short");
+        assert!(!output.contains("abc"));
+        assert!(!output.contains(":pw@"));
+        assert!(!output.contains("short"));
+        assert!(output.contains("localhost:6379"));
+    }
+    #[test]
     fn names() {
         for s in [
             "", "a'", "a`", "a;", "a b", "a\n", "é", "中文", "A", "1a", "_a",
@@ -1312,6 +1322,7 @@ mod tests {
             "port=3307",
             "bind-address=127.0.0.1",
             "mysqlx=OFF",
+            "named-pipe=OFF",
             "local_infile=OFF",
             "secure-file-priv=NULL",
             "performance_schema=OFF",

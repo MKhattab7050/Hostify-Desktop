@@ -258,6 +258,32 @@ impl Store {
                     .ok()
                     .and_then(|v| v["hostname"].as_str().map(str::to_owned));
             }
+            if site
+                .publish_state
+                .as_deref()
+                .is_none_or(|state| state == "failed")
+            {
+                let mut st = db.prepare("SELECT id,snapshot_json,created_resources_json FROM deployments WHERE site_id=?1 AND state IN ('failed','rolled_back') ORDER BY rowid DESC")?;
+                let journals = st
+                    .query_map([&site.id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if let Some((id, snapshot, _)) = journals
+                    .into_iter()
+                    .find(|(_, _, raw)| hostify_core::db::resources_needed(raw))
+                {
+                    site.publish_state = Some("recovery_required".into());
+                    site.publish_deployment_id = Some(id);
+                    site.publish_hostname = serde_json::from_str::<Value>(&snapshot)
+                        .ok()
+                        .and_then(|v| v["hostname"].as_str().map(str::to_owned));
+                }
+            }
             if let Some((status, detail)) = statuses.get(&site.id) {
                 site.status = status.clone();
                 site.status_detail = detail.clone();
@@ -333,6 +359,7 @@ struct DeploymentTask {
     task: tokio::task::JoinHandle<()>,
 }
 pub struct Engine {
+    ai_service: std::sync::OnceLock<Arc<crate::ai::AiService>>,
     pub(crate) builds: Mutex<HashMap<String, crate::build::BuildTask>>,
     stats: Arc<Mutex<Stats>>,
     pub public_probe: Option<Arc<dyn hostify_core::verify::PublicProbe>>,
@@ -350,6 +377,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(store: Arc<Store>, runtime: Arc<dyn SiteRuntime>, service: bool) -> Arc<Self> {
         Arc::new(Self {
+            ai_service: std::sync::OnceLock::new(),
             stats: Arc::new(Mutex::new(Stats::new())),
             public_probe: None,
             verifiers: Mutex::new(HashMap::new()),
@@ -371,6 +399,7 @@ impl Engine {
         service: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
+            ai_service: std::sync::OnceLock::new(),
             stats: Arc::new(Mutex::new(Stats::new())),
             public_probe: None,
             verifiers: Mutex::new(HashMap::new()),
@@ -386,7 +415,14 @@ impl Engine {
             publishing: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
+    pub fn ai(&self) -> Arc<crate::ai::AiService> {
+        self.ai_service
+            .get_or_init(|| crate::ai::AiService::new(self.store.clone()))
+            .clone()
+    }
     pub async fn shutdown(&self) {
+        self.ai().remote.stop().await;
+        self.ai().gateway.stop().await;
         crate::build::shutdown(self).await;
         let tasks = self
             .verifiers
@@ -443,7 +479,12 @@ impl Engine {
     }
     pub async fn engine_status(&self) -> Value {
         let [caddy, cloudflared] = self.store.detection.statuses(false).await;
-        let mut status = json!({"running":true,"version":env!("CARGO_PKG_VERSION"),"mode":if self.service{"service"}else{"user"},
+        let version =
+            serde_json::from_str::<Value>(include_str!("../../../src-tauri/tauri.conf.json"))
+                .ok()
+                .and_then(|v| v["version"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let mut status = json!({"running":true,"version":version,"mode":if self.service{"service"}else{"user"},
    "componentsReady":caddy.ready&&cloudflared.ready,"localHostingReady":caddy.ready,
    "caddy":caddy,"cloudflared":cloudflared,"dataDir":self.store.root,"binDir":self.store.root.join("bin")});
         if let Some(version) = caddy.version {
@@ -495,6 +536,11 @@ impl Engine {
                 }
             }
         }
+        // A gateway that cannot start records why and leaves the engine and sites alone.
+        let ai = self.ai();
+        tokio::spawn(async move { ai.gateway_restore().await });
+        let remote_engine = self.clone();
+        tokio::spawn(async move { crate::ai_remote_admin::recover(remote_engine).await });
         // Retry durable cleanup failures while the engine remains running, serialized with publish.
         let store = self.store.clone();
         let secrets = self.secrets.clone();
@@ -727,6 +773,16 @@ impl Engine {
         }
         let s = &self.store;
         match method {
+            m if m.starts_with("ai_remote_") => crate::ai_remote_admin::dispatch(self, m, p).await,
+            "ai_settings_set" => {
+                let _guard = self.operations.lock().await;
+                let saved = self.ai().dispatch(method, p).await?;
+                if saved["enabled"] == false {
+                    crate::ai_remote_admin::stop_connector(self).await?;
+                }
+                Ok(saved)
+            }
+            m if m.starts_with("ai_") => self.ai().dispatch(m, p).await,
             "list_app_templates" => Ok(json!(hostify_core::catalog::list())),
             "create_site_from_template" => {
                 let template_id = arg(&p, "templateId")?;
@@ -801,6 +857,11 @@ impl Engine {
                     .or(config.active_release.as_ref())
                     .ok_or_else(|| anyhow!("Import a release first."))?;
                 let release_path = s.root.join("sites").join(id).join("app").join(release);
+                // Auto-detection may repair missing folders, but must not turn
+                // an unsafe caller-supplied path into a silently accepted one.
+                config
+                    .validate_auto_heal_paths(&release_path)
+                    .map_err(|e| anyhow!(e))?;
                 config.auto_heal(&release_path, &site.kind);
                 config
                     .validate_kind(&release_path, &site.kind)
@@ -902,6 +963,46 @@ impl Engine {
                     )?;
                 }
                 Ok(json!({"rejected":rejected}))
+            }
+            "site_health" => {
+                let site = s.site(arg(&p, "siteId")?)?;
+                let path = if matches!(site.kind.as_str(), "node" | "php") {
+                    s.app_config(&site.id)?.health_path
+                } else {
+                    "/".into()
+                };
+                let local_url = format!("{}{}", site.local_url, path);
+                let public_url = if site.publish_state.as_deref() == Some("published") {
+                    site.publish_hostname
+                        .as_ref()
+                        .map(|host| format!("https://{host}"))
+                        .or_else(|| site.public_url.clone())
+                } else {
+                    None
+                };
+                let (local, public) = tokio::join!(
+                    local_site_health(&site.status, hostify_core::verify::health_probe(&local_url)),
+                    async {
+                        match public_url {
+                            Some(url) => {
+                                let mut v = hostify_core::verify::health_probe(&url).await;
+                                v["hostname"] = json!(url.trim_start_matches("https://"));
+                                v["fromThisPc"] = json!(true);
+                                v
+                            }
+                            None => json!({"ok":null,"detail":"Not published", "fromThisPc":true}),
+                        }
+                    }
+                );
+                Ok(shape_site_health(
+                    &site,
+                    local,
+                    public,
+                    &Utc::now().to_rfc3339(),
+                ))
+            }
+            "delete_site_snapshot" => {
+                crate::time_machine::delete(self, arg(&p, "siteId")?, arg(&p, "snapshotId")?).await
             }
             "site_snapshot_schedule" => Ok(json!(crate::time_machine::schedule(
                 self,
@@ -1247,11 +1348,15 @@ impl Engine {
             "get_site" => Ok(json!(s.site(arg(&p, "id")?)?)),
             "preview_url" => Ok(json!(s.site(arg(&p, "id")?)?.local_url)),
             "validate_source" => {
-                let path = arg(&p, "path")?;
-                let kind = kind(&p)?;
+                let path = PathBuf::from(arg(&p, "path")?);
+                let kind = kind(&p)?.to_owned();
                 let temp = s.root.join("run").join(uuid::Uuid::new_v4().to_string());
-                let report = hostify_core::import::import(Path::new(path), kind, &temp);
-                let _ = std::fs::remove_dir_all(temp);
+                let report = tokio::task::spawn_blocking(move || {
+                    let report = hostify_core::import::import(&path, &kind, &temp);
+                    let _ = std::fs::remove_dir_all(temp);
+                    report
+                })
+                .await?;
                 match report {
                     Ok(r) => Ok(json!(r)),
                     Err(e) => Ok(
@@ -1313,11 +1418,26 @@ impl Engine {
                         config.trusted_release = None;
                     }
                     let site_dir = s.root.join("sites").join(&id);
-                    let (report, release) =
-                        hostify_core::import::import_release(Path::new(source), kind, &site_dir)?;
+                    let source_path = PathBuf::from(source);
+                    let import_kind = kind.to_owned();
+                    let import_dir = site_dir.clone();
+                    let (report, release) = tokio::task::spawn_blocking(move || {
+                        hostify_core::import::import_release(
+                            &source_path,
+                            &import_kind,
+                            &import_dir,
+                        )
+                    })
+                    .await??;
                     let release_path = site_dir.join("app").join(&release);
-                    config.auto_heal(&release_path, &site_kind);
-                    if let Err(e) = config.validate_kind(&release_path, &site_kind) {
+                    let validation =
+                        config
+                            .validate_auto_heal_paths(&release_path)
+                            .and_then(|()| {
+                                config.auto_heal(&release_path, &site_kind);
+                                config.validate_kind(&release_path, &site_kind)
+                            });
+                    if let Err(e) = validation {
                         // Leave no refused import behind; add_site's folder is brand new.
                         let _ = std::fs::remove_dir_all(if method == "add_site" {
                             site_dir.clone()
@@ -1412,11 +1532,13 @@ impl Engine {
                     s.activity("info",Some(&id),"Application release imported; acknowledge trust and build before starting.")?;
                     return Ok(json!(s.site(&id)?));
                 }
-                let report = hostify_core::import::import(
-                    Path::new(source),
-                    kind,
-                    &s.root.join("sites").join(&id),
-                )?;
+                let source_path = PathBuf::from(source);
+                let import_kind = kind.to_owned();
+                let dest = s.root.join("sites").join(&id);
+                let report = tokio::task::spawn_blocking(move || {
+                    hostify_core::import::import(&source_path, &import_kind, &dest)
+                })
+                .await??;
                 let now = Utc::now().to_rfc3339();
                 if method == "add_site" {
                     let name = arg(&p, "name")?;
@@ -1777,9 +1899,29 @@ impl Engine {
                     .map_err(|_| anyhow!("Wait for the current deployment to finish"))?;
                 let rows = {
                     let db = s.db()?;
-                    let mut st=db.prepare("SELECT id FROM deployments WHERE site_id=?1 AND state IN ('waiting_dns','waiting_tls','verifying_public','recovery_required','published')")?;
-                    st.query_map([id], |r| r.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
+                    let mut st=db.prepare("SELECT id,state,created_resources_json FROM deployments WHERE site_id=?1 ORDER BY rowid")?;
+                    st.query_map([id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|(_, state, resources)| {
+                        matches!(
+                            state.as_str(),
+                            "waiting_dns"
+                                | "waiting_tls"
+                                | "verifying_public"
+                                | "recovery_required"
+                                | "published"
+                        ) || matches!(state.as_str(), "failed" | "rolled_back")
+                            && hostify_core::db::resources_needed(resources)
+                    })
+                    .map(|(id, _, _)| id)
+                    .collect::<Vec<_>>()
                 };
                 for dep in &rows {
                     self.stop_verifier(dep).await?;
@@ -2317,6 +2459,14 @@ mod path_safety_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("data")).unwrap();
         super::publishing_tests::seed(&store, "s", "failed", false);
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE deployments SET created_resources_json='{}' WHERE site_id='s'",
+                [],
+            )
+            .unwrap();
         assert_eq!(
             store.site("s").unwrap().publish_state.as_deref(),
             Some("failed")
@@ -2325,11 +2475,16 @@ mod path_safety_tests {
             .db()
             .unwrap()
             .execute(
-                "INSERT INTO deployments(id,site_id,state,snapshot_json,started_at) VALUES('new','s','rolled_back','{}','now')",
+                "INSERT INTO deployments(id,site_id,state,snapshot_json,created_resources_json,started_at) VALUES('new','s','rolled_back','{}','{}','now')",
                 [],
             )
             .unwrap();
         assert_eq!(store.site("s").unwrap().publish_state, None);
+        store.db().unwrap().execute("UPDATE deployments SET created_resources_json='{\"rollback_pending\":true}' WHERE id='new'", []).unwrap();
+        assert_eq!(
+            store.site("s").unwrap().publish_state.as_deref(),
+            Some("recovery_required")
+        );
     }
     #[tokio::test]
     async fn unpublish_during_provisioning_leaves_rows_unchanged() {
@@ -2394,6 +2549,69 @@ mod cleanup_safety_tests {
             );
             assert!(store.site("s").is_ok());
         }
+    }
+}
+
+async fn local_site_health(state: &str, probe: impl std::future::Future<Output = Value>) -> Value {
+    if state != "running" {
+        json!({"ok":null,"detail":"The website isn't running."})
+    } else {
+        probe.await
+    }
+}
+
+fn shape_site_health(site: &Site, local: Value, public: Value, checked_at: &str) -> Value {
+    let mut process = json!({"state":site.status});
+    if let Some(detail) = &site.status_detail {
+        process["detail"] = json!(detail);
+    }
+    json!({"siteId":site.id,"checkedAt":checked_at,"process":process,"local":local,"public":public})
+}
+
+#[cfg(test)]
+mod health_shape_tests {
+    use super::*;
+    #[tokio::test]
+    async fn stopped_site_skips_local_probe_but_keeps_public_evidence() {
+        let site: Site = serde_json::from_value(json!({"id":"site-1","kind":"static","runtimeVersion":null,"name":"Site","sourcePath":"test","localPort":9000,"localUrl":"http://127.0.0.1:9000","status":"stopped","autoStart":false,"fileCount":0,"sizeBytes":0,"createdAt":"now","updatedAt":"now"})).unwrap();
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let local = local_site_health(&site.status, async {
+            called.store(true, std::sync::atomic::Ordering::SeqCst);
+            json!({"ok":false,"detail":"unexpected"})
+        })
+        .await;
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        let public = json!({"ok":false,"status":503,"hostname":"example.test","fromThisPc":true,"detail":"HTTP 503"});
+        let result = shape_site_health(&site, local, public.clone(), "now");
+        assert_eq!(
+            result["local"],
+            json!({"ok":null,"detail":"The website isn't running."})
+        );
+        assert_eq!(result["public"], public);
+        let running =
+            local_site_health("running", async { json!({"ok":true,"detail":"HTTP 200"}) }).await;
+        assert_eq!(running["ok"], true);
+    }
+    #[test]
+    fn health_shape_preserves_probe_evidence_and_unpublished_null() {
+        let site: Site = serde_json::from_value(json!({"id":"site-1","kind":"static","runtimeVersion":null,"name":"Site","sourcePath":"test","localPort":9000,"localUrl":"http://127.0.0.1:9000","status":"error","statusDetail":"stopped unexpectedly","autoStart":false,"fileCount":0,"sizeBytes":0,"createdAt":"now","updatedAt":"now"})).unwrap();
+        let local =
+            json!({"ok":false,"status":503,"latencyMs":7,"detail":"HTTP 503","checkedAt":"now"});
+        let public = json!({"ok":null,"detail":"Not published","fromThisPc":true});
+        assert_eq!(
+            shape_site_health(&site, local.clone(), public.clone(), "now"),
+            json!({"siteId":"site-1","checkedAt":"now","process":{"state":"error","detail":"stopped unexpectedly"},"local":local,"public":public})
+        );
+        let mut running = site;
+        running.status_detail = None;
+        let result = shape_site_health(
+            &running,
+            json!({"ok":true,"detail":"HTTP 200"}),
+            json!({"ok":true,"hostname":"example.test","fromThisPc":true,"status":200,"detail":"HTTP 200"}),
+            "later",
+        );
+        assert!(result["process"].get("detail").is_none());
+        assert_eq!(result["public"]["hostname"], "example.test");
     }
 }
 

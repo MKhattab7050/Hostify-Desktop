@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Loader2, X } from "lucide-react";
 import { useStore } from "../store";
 import { listen } from "../lib/api";
-import { Button, cx, fmtBytes, fmtVersion } from "./ui";
+import { Button, Notice, cx, fmtBytes, fmtVersion } from "./ui";
 import { Logo } from "./Sidebar";
 
 type Row = { label: string; detail: string; state: "ok" | "bad" | "wait" };
@@ -10,7 +10,7 @@ type Row = { label: string; detail: string; state: "ok" | "bad" | "wait" };
 function CheckRow({ label, detail, state }: Row) {
   return (
     <li className="flex items-start gap-3 py-3">
-      <span className={cx("grid h-6 w-6 shrink-0 place-items-center rounded-full", state === "ok" ? "bg-kelpsoft text-kelp" : state === "bad" ? "bg-buoysoft text-buoy" : "bg-panel2 text-ink2")}>
+      <span className={cx("grid h-6 w-6 shrink-0 place-items-center rounded-full", state === "ok" ? "bg-oksoft text-ok" : state === "bad" ? "bg-buoysoft text-buoy" : "bg-panel2 text-ink2")}>
         {state === "ok" ? <Check size={13} strokeWidth={3} aria-label="Ready" /> : state === "bad" ? <X size={13} strokeWidth={3} aria-label="Needs attention" /> : <Loader2 size={13} className="spin" aria-label="Checking" />}</span>
       <div className="min-w-0"><div className="font-medium">{label}</div><div className="break-words text-[13px] text-ink2">{detail}</div></div>
     </li>
@@ -57,7 +57,7 @@ export function Onboarding({ onFinish }: { onFinish: () => void }) {
           <h1 className="text-[26px] font-bold">Check this computer</h1>
           <ul className="mt-3 divide-y divide-line rounded-card border border-line bg-panel px-4" aria-live="polite">{rows.map((r) => <CheckRow key={r.label} {...r} />)}</ul>
           {!ready && <p className="mt-3 text-[13px] text-ink2">Hostify downloads Caddy and cloudflared from their official releases and checks each file against a pinned checksum before using it.</p>}
-          {err && <p role="alert" className="selectable mt-3 text-buoy">{err}</p>}
+          {err && <Notice tone="bad" title="Components couldn't be installed" className="mt-3">{err}</Notice>}
           <div className="mt-6 flex items-center gap-2">
             {ready ? <Button variant="primary" onClick={start}>Add your first website</Button>
               : <Button variant="primary" busy={busy} onClick={run}>{busy ? (progress ? `Installing ${progress.name}: ${progress.percent}%` : "Installing") : err ? "Try installing again" : "Install components"}</Button>}

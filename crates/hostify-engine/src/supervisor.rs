@@ -491,6 +491,76 @@ impl Supervisor {
     pub async fn stop_site_tunnel(&self, id: &str) -> Result<(), String> {
         self.for_site(id).stop_tunnel().await
     }
+    /// A remote-AI connector is deliberately outside the website `tunnel:` namespace.
+    /// Tokens use the existing environment-only launch path and redacted log pumps.
+    pub async fn start_ai_remote_connector(&self, id: &str, token: &str) -> Result<(), String> {
+        let id = uuid::Uuid::parse_str(id)
+            .map_err(|_| "Invalid remote connector identifier".to_owned())?
+            .to_string();
+        if token.is_empty() {
+            return Err("Remote connector credential is missing".into());
+        }
+        let key = format!("ai-remote:{id}");
+        let port = metrics_port(&key);
+        self.launch(Spec {
+            key,
+            site: None,
+            exe: self
+                .store
+                .root
+                .join("bin")
+                .join(hostify_core::paths::CLOUDFLARED_EXE),
+            args: vec![
+                "tunnel".into(),
+                "--no-autoupdate".into(),
+                "--metrics".into(),
+                format!("127.0.0.1:{port}"),
+                "run".into(),
+            ],
+            token: Some(token.into()),
+            cwd: None,
+            env: vec![],
+            redact: vec![],
+            log: self
+                .store
+                .root
+                .join("logs")
+                .join(format!("ai-remote-{id}.log")),
+            port,
+            path: "/ready".into(),
+            role: Role::Connector,
+            health: Health::Strict2xx,
+            restart: RestartPolicy::Always,
+            memory_limit_mb: None,
+        })
+        .await?;
+        Ok(())
+    }
+    pub async fn stop_ai_remote_connector(&self, id: &str) -> Result<(), String> {
+        let id = uuid::Uuid::parse_str(id)
+            .map_err(|_| "Invalid remote connector identifier".to_owned())?;
+        self.stop(&format!("ai-remote:{id}")).await
+    }
+    pub async fn ai_remote_connector_connections(&self, id: &str) -> u64 {
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            return 0;
+        };
+        let key = format!("ai-remote:{id}");
+        let supervised = self
+            .workers
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|worker| !worker.task.is_finished());
+        if !supervised {
+            return 0;
+        }
+        let port = metrics_port(&key);
+        if !http_ok(port, "/ready").await {
+            return 0;
+        }
+        tunnel_connections(port).await
+    }
     pub fn new(store: Arc<Store>) -> io::Result<Arc<Self>> {
         let mysql = crate::mysql::Manager::production(store.clone());
         Self::with_mysql(store, mysql)
@@ -2659,10 +2729,15 @@ impl Supervisor {
                 key: "mysql".into(),
                 site: None,
                 exe,
-                args: vec![format!(
-                    "--defaults-file={}",
-                    self.store.root.join("mysql/my.ini").display()
-                )],
+                args: vec![
+                    format!(
+                        "--defaults-file={}",
+                        self.store.root.join("mysql/my.ini").display()
+                    ),
+                    // Old Hostify configurations used enable-named-pipe=OFF,
+                    // which MySQL treats as enabling the legacy switch.
+                    "--named-pipe=OFF".into(),
+                ],
                 token: None,
                 cwd: Some(self.store.root.join("mysql")),
                 env: vec![],

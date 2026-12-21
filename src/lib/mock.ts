@@ -6,16 +6,27 @@ const now = () => new Date().toISOString();
 let sites: Site[] = [
   { id: "s1", name: "Bakery landing page", sourcePath: "C:\\Hostify\\sites\\s1", localPort: 18080, localUrl: "http://127.0.0.1:18080",
     status: "running", domainId: "d1", publicUrl: "https://bakery.example.com", publishState: "published", publishHostname: "bakery.example.com", autoStart: true, fileCount: 42, sizeBytes: 6_400_000, createdAt: now(), updatedAt: now() },
-  { id: "s2", name: "Portfolio", sourcePath: "C:\\Hostify\\sites\\s2", localPort: 18081, localUrl: "http://127.0.0.1:18081",
+  { id: "s3", kind: "node", runtimeVersion: "24.22.2", name: "Shop API", sourcePath: "C:\\Users\\you\\code\\shop-api", localPort: 18081, localUrl: "http://127.0.0.1:18081",
+    status: "running", domainId: "d2", publicUrl: "https://shop.example.com", publishState: "published", publishHostname: "shop.example.com", autoStart: true, fileCount: 318, sizeBytes: 48_200_000, createdAt: now(), updatedAt: now() },
+  { id: "s4", kind: "php", runtimeVersion: "8.4.27-1", name: "Client portal", sourcePath: "C:\\Users\\you\\code\\portal", localPort: 18082, localUrl: "http://127.0.0.1:18082",
+    status: "error", statusDetail: "PHP exited with code 255 three times in 2 minutes: Call to undefined function intl_get_error_code().", domainId: "d3", publicUrl: "https://portal.example.com", publishState: "published", publishHostname: "portal.example.com", autoStart: true, fileCount: 1204, sizeBytes: 91_000_000, createdAt: now(), updatedAt: now() },
+  { id: "s2", name: "Portfolio", sourcePath: "C:\\Hostify\\sites\\s2", localPort: 18083, localUrl: "http://127.0.0.1:18083",
     status: "stopped", autoStart: false, fileCount: 18, sizeBytes: 2_100_000, createdAt: now(), updatedAt: now() },
+  { id: "s5", name: "Northwind Traders customer documentation and knowledge base (internal draft)", sourcePath: "C:\\Users\\you\\Documents\\northwind-docs", localPort: 18084, localUrl: "http://127.0.0.1:18084",
+    status: "running", autoStart: true, fileCount: 640, sizeBytes: 22_000_000, createdAt: now(), updatedAt: now() },
 ];
 if (typeof location !== "undefined" && location.search.includes("empty")) sites = [];
 const domains: Domain[] = [
   { id: "d1", hostname: "bakery.example.com", zoneName: "example.com", zoneId: "z1", siteId: "s1", dnsStatus: "configured", httpsVerified: true },
+  { id: "d2", hostname: "shop.example.com", zoneName: "example.com", zoneId: "z1", siteId: "s3", dnsStatus: "configured", httpsVerified: true },
+  { id: "d3", hostname: "portal.example.com", zoneName: "example.com", zoneId: "z1", siteId: "s4", dnsStatus: "configured", httpsVerified: true },
 ];
 let settings: AppSettings = { launchOnLogin: true, startEngineOnBoot: false, closeToTray: true, theme: "system", basePortStart: 18080 };
 let cf = { connected: false } as { connected: boolean; accountName?: string; accountId?: string; tokenHint?: string };
 const activity: ActivityEntry[] = [
+  { id: 5, ts: now(), level: "error", siteId: "s4", message: "Client portal stopped after 3 crashes. Guardian paused restarts." },
+  { id: 4, ts: now(), level: "warn", siteId: "s3", message: "Public check for shop.example.com returned 502" },
+  { id: 3, ts: now(), level: "info", siteId: "s3", message: "Shop API restarted" },
   { id: 2, ts: now(), level: "info", siteId: "s1", message: "Bakery landing page is live at https://bakery.example.com" },
   { id: 1, ts: now(), level: "info", message: "Hostify engine started" },
 ];
@@ -85,8 +96,26 @@ function buildStatus(id: string) {
   return { siteId: id, buildId: b.id, step: t < 1 ? "install" : "build", state: "running", detail: "Running the application step.", exitCode: null };
 }
 
+// Preview flags in the URL: ?offline (engine unreachable), ?partial (some requests fail), ?legacy (engine without site_health), ?slow (long loads).
+const flags = typeof location !== "undefined" ? location.search : "";
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+function health(id: string) {
+  const s = sites.find((x) => x.id === id); if (!s) throw new Error("Website not found");
+  const pub = !!s.publicUrl; const at = now();
+  const local = s.status !== "running" ? { ok: null, detail: "The website isn't running." }
+    : { ok: true, status: 200, latencyMs: id === "s3" ? 31 : 9, detail: id === "s3" ? "GET /health answered on this PC." : "GET / answered on this PC.", checkedAt: at };
+  const publicProbe = !pub ? { ok: null, detail: "Not published.", fromThisPc: true as const }
+    : id === "s3" ? { ok: false, status: 502, latencyMs: 640, hostname: "shop.example.com", detail: "Cloudflare reached the tunnel but the app behind it sent a bad response (502).", checkedAt: at, fromThisPc: true as const }
+    : s.status !== "running" ? { ok: false, status: 502, latencyMs: 410, hostname: s.publishHostname, detail: "Cloudflare reached the tunnel, but nothing is serving behind it.", checkedAt: at, fromThisPc: true as const }
+    : { ok: true, status: 200, latencyMs: 182, hostname: s.publishHostname, detail: "HTTPS answered with this website's content.", checkedAt: at, fromThisPc: true as const };
+  return { siteId: id, checkedAt: at, process: { state: s.status, detail: s.statusDetail }, local, public: publicProbe };
+}
+
 export async function mock<T>(cmd: string, a: Record<string, any> = {}): Promise<T> {
-  await wait(120);
+  await wait(flags.includes("slow") ? 4000 : 120);
+  if (flags.includes("offline") && cmd !== "pick_path") throw new Error("Hosting engine is unavailable: The system cannot find the file specified. (os error 2)");
+  if (flags.includes("partial") && (cmd === "tunnel_health" || (cmd === "list_deployments" && a.siteId === "s3") || cmd === "list_site_snapshots")) throw new Error("Hosting engine request timed out; the operation may still be running. Check its status before retrying.");
+  if (flags.includes("legacy") && (cmd === "site_health" || cmd === "delete_site_snapshot")) throw new Error(`Unknown method ${cmd}`);
   const r = (v: unknown) => v as T;
   switch (cmd) {
     case "engine_status": return r({ running: true, version: "preview", mode: "user", componentsReady: true, localHostingReady: true, caddyVersion: "preview", cloudflaredVersion: "preview", caddy: { installed: true, ready: true, version: "preview", path: "C:\Hostify\bin\caddy.exe" }, cloudflared: { installed: true, ready: true, version: "preview", path: "C:\Hostify\bin\cloudflared.exe" }, dataDir: "C:\Hostify", binDir: "C:\Hostify\bin" });
@@ -135,12 +164,11 @@ export async function mock<T>(cmd: string, a: Record<string, any> = {}): Promise
       }));
       return r({rejected});
     }
-    case "site_snapshot_schedule": return r(snapshotSchedules.get(a.siteId) ?? {
-      enabled:false,everyHours:24,lastRunUnix:null,lastAttemptUnix:null,pausedForCapacity:false
-    });
+    case "site_snapshot_schedule": { const l = siteSnapshots.get(a.siteId) ?? []; const base = snapshotSchedules.get(a.siteId) ?? { enabled: false, everyHours: 24 as const, lastRunUnix: null, lastAttemptUnix: null, pausedForCapacity: false };
+      return r({ ...base, pausedForCapacity: base.enabled && l.length >= 5, retained: l.length, capacity: 5, storageBytes: l.reduce((n, x) => n + x.archiveBytes, 0), lastError: null }); }
     case "set_site_snapshot_schedule": {
       const state={enabled:!!a.enabled,everyHours:a.everyHours,lastRunUnix:null,lastAttemptUnix:null,pausedForCapacity:false};
-      snapshotSchedules.set(a.siteId,state);return r(state);
+      snapshotSchedules.set(a.siteId,state);return mock<T>("site_snapshot_schedule",{siteId:a.siteId});
     }
     case "create_site_snapshot": {
       const site = sites.find((s) => s.id === a.siteId);
@@ -162,7 +190,7 @@ export async function mock<T>(cmd: string, a: Record<string, any> = {}): Promise
       if (!(siteSnapshots.get(a.siteId) ?? []).some(s=>s.id===a.snapshotId)) throw new Error("Snapshot not found");
       return r({restored:true,requiresBuild:site.kind==="node"||site.kind==="php",includesDatabase:false});
     }
-    case "guardian_status": return r(guardian.get(a.siteId) ?? { enabled: false, consecutiveFailures: 0, recoveryAttempts: 0, lastResult: "Monitoring disabled" });
+    case "guardian_status": return r(guardian.get(a.siteId) ?? (a.siteId === "s4" ? { enabled: true, consecutiveFailures: 3, recoveryAttempts: 1, lastResult: "Health check failed: no response on port 18082", lastCheckedAt: ago(90_000) } : { enabled: false, consecutiveFailures: 0, recoveryAttempts: 0, lastResult: "Monitoring disabled" }));
     case "guardian_enable": {
       const status = { enabled: a.enabled, consecutiveFailures: 0, recoveryAttempts: guardian.get(a.siteId)?.recoveryAttempts ?? 0, lastResult: a.enabled ? "Monitoring enabled" : "Monitoring disabled" };
       guardian.set(a.siteId, status); return r(status);
@@ -250,7 +278,14 @@ export async function mock<T>(cmd: string, a: Record<string, any> = {}): Promise
     case "retry_verification": { const s = started.get(a.id); if (s) s.at = Date.now() - 9000; return r(s && previewDeployment(s.siteId, s.hostname, s.at, a.id)); }
     case "cancel_deployment": { const s = started.get(a.id); return r(s && { ...previewDeployment(s.siteId, s.hostname, s.at, a.id), state: "recovery_required" }); }
     case "list_domains": return r(domains);
-    case "tunnel_health": return r([{ tunnelId: "t1", name: "hostify-s1", connected: true, connections: 4, lastChange: now() }]);
+    case "tunnel_health": return r(["s1", "s3", "s4"].map((id, i) => ({ tunnelId: `t${i}`, name: `hostify-${id}`, connected: true, connections: 4, lastChange: ago(3_600_000 * (i + 2)) })));
+    case "site_health": return r(health(a.siteId));
+    case "list_deployments": {
+      const s = sites.find((x) => x.id === a.siteId); const live = [...started.entries()].filter(([, v]) => v.siteId === a.siteId).map(([id, v]) => previewDeployment(v.siteId, v.hostname, v.at, id));
+      const past = s?.publishHostname && !live.length ? [{ id: `hist-${s.id}`, siteId: s.id, hostname: s.publishHostname, state: "published", steps: [], startedAt: ago(s.id === "s1" ? 2 * 864e5 : 864e5), finishedAt: ago(s.id === "s1" ? 2 * 864e5 - 9e4 : 864e5 - 8e4) }] : [];
+      return r([...live.reverse(), ...past]);
+    }
+    case "delete_site_snapshot": { const l = siteSnapshots.get(a.siteId) ?? []; if (!l.some((x) => x.id === a.snapshotId)) throw new Error("Snapshot not found"); siteSnapshots.set(a.siteId, l.filter((x) => x.id !== a.snapshotId)); return r({ deleted: true }); }
     case "list_activity": return r(activity);
     case "site_logs": return r(["[preview] Logs appear here when the engine is running."]);
     case "get_settings": return r(settings);

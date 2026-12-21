@@ -64,7 +64,7 @@ function VarForm({ site, initial, onClose, onSaved }: { site: Site; initial?: En
         <label className="flex items-start gap-2.5"><input type="checkbox" className="mt-1" checked={secret} onChange={(e) => setSecret(e.target.checked)} />
           <span>Mark as secret<span className="block text-[13px] text-ink2">Encrypted for your Windows account, hidden in Hostify, and removed from captured logs.</span></span></label>
         {err && <p role="alert" className="selectable text-buoy">{err}</p>}
-        <div className="flex justify-end gap-2"><Button onClick={onClose}>Cancel</Button><Button type="submit" variant="primary" busy={busy} disabled={!nameOk}>Save variable</Button></div>
+        <div className="flex justify-end gap-2"><Button onClick={onClose}>Cancel</Button><Button type="submit" variant="primary" busy={busy} disabled={!nameOk} title={!nameOk ? "Enter a valid variable name" : undefined}>Save variable</Button></div>
       </form>
     </Modal>
   );
@@ -91,7 +91,7 @@ function ImportDialog({ site, onClose, onDone }: { site: Site; onClose: () => vo
         {errors && <div role="alert" className="rounded-ctl border border-buoy bg-buoysoft p-3 text-[13px]"><p className="font-medium">These lines weren't imported</p>
           <ul className="mt-1">{errors.map((e) => <li key={e.line}>Line {e.line}: {e.message}</li>)}</ul></div>}
         {err && <p role="alert" className="selectable text-buoy">{err}</p>}
-        <div className="flex justify-end gap-2"><Button onClick={onClose}>Close</Button><Button variant="primary" busy={busy} disabled={!text.trim()} onClick={run}>Import variables</Button></div>
+        <div className="flex justify-end gap-2"><Button onClick={onClose}>Close</Button><Button variant="primary" busy={busy} disabled={!text.trim()} title={!text.trim() ? "Enter variables to import" : undefined} onClick={run}>Import variables</Button></div>
       </div>
     </Modal>
   );
@@ -110,7 +110,7 @@ export function EnvVars({ site, onRestartNeeded }: { site: Site; onRestartNeeded
   return (
     <div className="grid gap-2">
       <div className="flex flex-wrap items-center justify-end gap-1.5">
-        <Button size="sm" variant="ghost" onClick={exportFile} disabled={!vars?.length}>Export non-secret</Button>
+        <Button size="sm" variant="ghost" onClick={exportFile} disabled={!vars?.length} title={!vars?.length ? "No variables available to export" : undefined}>Export non-secret</Button>
         <Button size="sm" variant="ghost" onClick={() => setImporting(true)}>Import .env</Button>
         <Button size="sm" onClick={() => setAdding(true)}><Plus size={13} aria-hidden />Add variable</Button>
       </div>

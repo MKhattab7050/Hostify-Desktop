@@ -15,6 +15,26 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+/// Engine events the shell passes on to the UI. An event missing here never
+/// reaches the frontend, even though engine-level tests still see it.
+fn is_forwarded_event(event: &str) -> bool {
+    matches!(
+        event,
+        "site-status"
+            | "deployment-update"
+            | "activity"
+            | "components-progress"
+            | "runtime-progress"
+            | "mysql-progress"
+            | "app-build"
+            | "ai_chat"
+            | "ai_op"
+            | "ai_eval"
+            | "ai_knowledge"
+            | "ai_conversation_changed"
+    )
+}
+
 type Replies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 struct Connection {
     write: Mutex<tokio::io::WriteHalf<NamedPipeClient>>,
@@ -110,16 +130,7 @@ impl EngineClient {
                     break;
                 };
                 if let Some(event) = value.get("event").and_then(Value::as_str) {
-                    if matches!(
-                        event,
-                        "site-status"
-                            | "deployment-update"
-                            | "activity"
-                            | "components-progress"
-                            | "runtime-progress"
-                            | "mysql-progress"
-                            | "app-build"
-                    ) {
+                    if is_forwarded_event(event) {
                         let _ =
                             app.emit(event, value.get("payload").cloned().unwrap_or(Value::Null));
                     }
@@ -180,12 +191,11 @@ impl EngineClient {
         };
         // Never replay mutations after an ambiguous failure. Replies belong to a
         // connection, so a late old response cannot affect a reconnected client.
-        let result = match timeout(Duration::from_secs(120), request).await {
+        let result = match timeout(method_timeout(method), request).await {
             Ok(result) => result,
             Err(_) => {
-                connection.disconnect().await;
                 Err(
-                    "Hosting engine request timed out; check the operation status before retrying"
+                    "Hosting engine request timed out; the operation may still be running. Check its status or activity before retrying"
                         .into(),
                 )
             }
@@ -216,5 +226,45 @@ impl EngineClient {
             }
         }
         result
+    }
+}
+
+fn method_timeout(method: &str) -> Duration {
+    Duration::from_secs(match method {
+        m if m.starts_with("ai_") => 30,
+        "build_app"
+        | "mysql_setup"
+        | "install_runtime"
+        | "publish_site"
+        | "ensure_components"
+        | "backup_database"
+        | "restore_database"
+        | "create_site_snapshot"
+        | "restore_site_snapshot"
+        | "verify_site_snapshot"
+        | "export_site_snapshot"
+        | "add_site"
+        | "update_site_files"
+        | "validate_source"
+        | "inspect_project" => 3600,
+        _ => 120,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_forwarded_event;
+
+    #[test]
+    fn ai_events_reach_the_ui() {
+        for event in ["ai_chat", "ai_op", "ai_eval", "ai_knowledge"] {
+            assert!(is_forwarded_event(event), "{event} is not forwarded");
+        }
+    }
+
+    #[test]
+    fn hosting_events_still_reach_the_ui_and_unknown_events_do_not() {
+        assert!(is_forwarded_event("site-status"));
+        assert!(!is_forwarded_event("ai_unknown"));
     }
 }

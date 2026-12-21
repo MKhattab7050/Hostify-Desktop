@@ -145,3 +145,16 @@ interface PhpAppConfigFields {
 Extension names are restricted to the task's allowlist and must have a DLL in the selected runtime's ext directory. Size settings accept digits with an optional uppercase K/M/G suffix; max_execution_time accepts digits only. Relative document and persistent paths use the release's lexical and canonical containment checks, including junction checks. Inspection suggests public when only public/index.php exists, identifies WordPress from wp-config-sample.php, suggests wp-content and wp-config.php persistence, checks simple Composer require.php constraints against pinned PHP versions, reports database use, and warns about Composer dependencies without vendor. Inspection runs no project code.
 
 For PHP, `app_status` additionally returns `workers: {port:number,pid:number|null,health:string}[]`. `processCount`, `memoryBytes`, `cpuPercent`, `restarts`, and the most recent `lastExitCode`/`lastExitAt` aggregate the pool. `activeRelease` identifies the promoted release; there is no single PHP internalPort or pid. Statistics are sampled only on request. A worker's crash-loop error remains visible even while the other workers and Caddy respond.
+
+
+## Health, retention and request timeouts
+
+`site_health({siteId})` returns `{siteId, checkedAt, process:{state, detail?}, local:Probe, public:Probe & {hostname?, fromThisPc:true}}`; `Probe` is `{ok:boolean|null, status?:number, latencyMs?:number, detail:string, checkedAt?:string}`. Both checks are fresh GETs; redirects are not followed. Public HTTPS is tested from this PC, with an eight-second maximum; `ok:null` means not published. Local uses the configured health path for Node/PHP.
+
+`site_snapshot_schedule({siteId})` and `set_site_snapshot_schedule` return `{enabled, everyHours, lastRunUnix, lastAttemptUnix, pausedForCapacity, retained, capacity, storageBytes, lastError}`. The timestamp and error fields can be null. Capacity is five. `delete_site_snapshot({siteId,snapshotId})` returns `{deleted:true}`; it removes only the selected snapshot archive and record. The scheduler clears a capacity pause on its next tick after the count drops below capacity.
+
+The shell waits 3,600 seconds for `build_app`, `mysql_setup`, `install_runtime`, `publish_site`, `ensure_components`, database backup/restore, snapshot create/restore/verify/export, `add_site`, `update_site_files`, `validate_source`, and `inspect_project`; other methods have 120 seconds. A timeout removes only that request's reply slot: the engine operation may still be running, so check its status or activity before retrying. Connection establishment has a separate 12-second limit. Each pipe session admits at most 16 pending requests and reports a busy error beyond that limit.
+
+`engine_status.version` is the desktop product version embedded from `src-tauri/tauri.conf.json`; Cargo package versions remain separate internal metadata.
+
+When a site's process state is not `running`, `site_health.local` is `{ "ok": null, "detail": "The website isn't running." }` and no local request is made. Published sites are still checked publicly. Dispatched requests continue after a client disconnect or transport failure, although their replies cannot be delivered; explicit engine or runtime shutdown can still interrupt them.
